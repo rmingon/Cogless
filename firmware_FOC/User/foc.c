@@ -1,0 +1,1418 @@
+/* SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Cogless-Commercial
+ * Copyright (c) 2026 Ronan Mingon */
+/*
+ * foc.c - sensorless single-shunt FOC, see foc.h.
+ *
+ * Timing in one PWM period (TIM1 centre-aligned, counting 0 -> ARR -> 0;
+ * TIM2 is reset by TIM1 at the bottom and carries both ADC triggers):
+ *
+ *   bottom          c_lo        c_mid        c_hi      top
+ *     |--- V7 -------|--- Vb -----|--- Va -----|-- V0 --|-- (mirror) --|
+ *     UEV, ISR k     ^ +delay: B  ^ +delay: A, Vbus, NTC
+ *                    (TIM2 CC1)   (TIM2 CC3)
+ *
+ * ISR k (at the bottom) reads the samples of period k-1, computes the
+ * voltages of period k+1 and writes them to the preloaded compare
+ * registers, which latch at the next update event. The sampled period's
+ * phase order and applied voltage are kept in a two-entry ring.
+ *
+ * Units: currents mA, voltages mV, flux Q14 per unit (16384 = rotor flux),
+ * angles uint16 (65536 = one electrical turn), speeds in angle units per
+ * tick with 16 fractional bits. No division in the interrupt path.
+ */
+#include "foc.h"
+#include "foc_config.h"
+#include "foc_math.h"
+#include "debug.h"
+
+#if FOC_ISR_IN_RAM
+#define RAMFUNC __attribute__((section(".ramfunc")))   /* inside .data, see Ld/Link.ld */
+#else
+#define RAMFUNC
+#endif
+
+enum { PH_U = 0, PH_V = 1, PH_W = 2 };
+
+/* ------------------------------------------------------- derived limits */
+/* precharge: an OCREF pulse shorter than the dead time is swallowed by the
+ * dead-time generator, so only the low sides conduct, yet OCxN sees an
+ * edge every period */
+#define PRECHARGE_CCR          (PWM_DEAD_TIME_TICKS / 4U + 1U)
+#define TRIG_A_DEFAULT         (PWM_PERIOD_TICKS / 2U + TIM2_SKEW_TICKS)
+#define TRIG_B_DEFAULT         (SHUNT_TRIG_DELAY_TICKS + TIM2_SKEW_TICKS)
+#define I_MA_Q10               ((int32_t)(((uint32_t)BOARD_I_MA_PER_LSB_NUM * 1024U) / BOARD_I_MA_PER_LSB_DEN))
+#define VBUS_MV_Q10            ((uint32_t)(((uint32_t)BOARD_VBUS_MV_NUM * 1024U) / BOARD_VBUS_MV_DEN))
+#define W_HANDOFF              ERPM_TO_WQ16(START_HANDOFF_ERPM)
+#if TEST_AUTORUN
+#define W_MAX                  ERPM_TO_WQ16(TEST_AUTORUN_ERPM_MAX)
+#else
+#define W_MAX                  ERPM_TO_WQ16(ERPM_MAX)
+#endif
+#define W_MIN_RUN              ERPM_TO_WQ16(ERPM_MIN_RUN)
+#define START_I_STEP_MA        ((((int32_t)START_I_MA * 1000L) / ((long)START_I_RAMP_MS * (long)CTRL_TICK_HZ)) + 1)
+#define CAL_TICKS              128U                               /* 2 samples per tick -> 256 samples */
+#define CAL_SHIFT              8U
+#define I_CLAMP_MA             32000                              /* keeps the Clarke products inside 32 bits */
+
+typedef struct
+{
+    uint8_t ph_max;     /* phase with the longest high-side pulse: sample A = +i      */
+    uint8_t ph_min;     /* phase with the shortest high-side pulse: sample B = -i     */
+    uint8_t valid;      /* both windows at least SHUNT_MIN_WINDOW_TICKS wide          */
+    uint8_t bridge;     /* bridge was on during that period                           */
+    int16_t va_mv;      /* alpha / beta voltage applied in that period, after the     */
+    int16_t vb_mv;      /* window stretching and clamping (observer input)            */
+} sample_desc_t;
+
+typedef struct
+{
+    int32_t integ_q16;
+} pi_t;
+
+typedef struct
+{
+    volatile foc_state_t state;
+    volatile foc_fault_t fault;
+    volatile uint32_t fault_ms;
+
+    /* time */
+    volatile uint32_t tick;
+    volatile uint32_t ms;
+    uint16_t ms_acc;
+    uint32_t state_ticks;
+    uint8_t  reverse;
+
+    /* commands from main */
+    volatile int32_t  iq_target_ma;
+    volatile uint16_t throttle;
+    volatile uint16_t i_limit_pm;
+    /* scaling from main (divisions live there) */
+    volatile int32_t  k_tick_per_mv_q16;   /* PWM ticks per mV                */
+    volatile int32_t  k_mv_per_tick_q12;   /* mV per PWM tick                 */
+
+    /* measurements */
+    int32_t  i_offset_lsb;
+    uint32_t cal_sum;
+    volatile uint16_t cal_count;
+    int32_t  i_ph[3];                      /* phase currents, mA              */
+    int32_t  i_a_ma, i_b_ma;               /* last shunt samples, mA          */
+    int32_t  ia, ib;                       /* alpha / beta, mA                */
+    int32_t  id, iq;                       /* d / q, mA                       */
+    int32_t  id_prev, iq_prev;             /* previous tick, for the two-period mean */
+    int32_t  id_filt_x16, iq_filt_x16;
+    uint16_t vbus_raw;
+    uint32_t vbus_filt_x16;
+    volatile uint16_t vbus_mv;
+    volatile uint16_t ntc_raw;
+    uint8_t  cur_ok;                       /* this tick's currents are fresh  */
+
+    /* observer */
+    int32_t  psi_a, psi_b;                 /* stator flux, Q14 per unit       */
+    volatile int32_t omega_q16;            /* angle units per tick, Q16       */
+    uint32_t theta_acc;                    /* angle, 16 fractional bits       */
+    uint16_t theta_hat;
+    int16_t  flux_err_q14;
+
+    /* open loop */
+    uint32_t theta_ol_acc;
+    int32_t  omega_ol_q16;
+    uint16_t handoff_cnt;
+
+    /* regulators */
+    int32_t  id_ref, iq_ref;
+    int32_t  iq_cap_ma;                    /* governor: speed / current fold-back */
+    pi_t     pi_d, pi_q;
+    int32_t  vd, vq;
+    uint16_t theta_used;
+    int16_t  pat[3];                       /* measurement pattern, negated every other tick */
+    int16_t  nom_hold[3];                  /* nominal compare values of the even tick */
+    sample_desc_t desc[2];
+
+    /* protections */
+    uint8_t  oc_count;
+    uint8_t  sag_count;
+    uint8_t  miss_run;
+    uint16_t stall_ticks;
+    uint16_t desync_ticks;
+    uint16_t stop_ticks;
+    uint16_t ovr_win;
+
+    /* beep */
+    uint16_t beep_half;
+    uint16_t beep_cnt;
+    uint32_t beep_left;
+    uint8_t  beep_pol;
+
+    /* diagnostics */
+#if FOC_PROBE_ALIGN_MV
+    int32_t  probe_sum_a, probe_sum_b;
+    uint16_t probe_n;
+    volatile int32_t probe_ia_avg, probe_ib_avg;   /* mA, last 1024 ticks */
+    int32_t  probe_vd_q8;                          /* ramped probe voltage */
+#endif
+    int32_t  fault_vd_mv;      /* d voltage when the last fault was raised */
+    int32_t  fault_id_ma;      /* filtered d current at the last fault */
+    uint16_t fault_vbus_mv;
+    uint16_t isr_max;
+    uint16_t overrun;
+    uint16_t sample_miss;
+    uint16_t sample_invalid;
+    uint16_t phase_err;
+    /* trigger diagnostics (debugger): STATR bits ever seen at the ISR entry
+     * (0x02 EOC, 0x04 JEOC, 0x08 JSTRT, 0x10 STRT), ticks with both samples,
+     * TIM2 count at the ISR entry (small if TIM2 is reset at the bottom) */
+    uint32_t stat_seen;
+    uint32_t sample_ok;
+    uint16_t tim2_cnt_at_isr;
+    uint16_t tim1_cnt_at_isr;
+    uint8_t  fault_state;
+    int32_t  fault_i_ma;
+    volatile uint8_t loop_alive;
+} foc_t;
+
+static foc_t m;
+
+/* ADC self-test at init (debugger): software conversions, one channel at a
+ * time, long sample time. [0] phase U divider (0 V at rest -> ~0),
+ * [1] battery divider, [2] NTC, [3] PGA output (~2048 at zero current).
+ * Three equal values mean the channel selection is not effective. */
+volatile uint16_t adc_selftest[4];
+
+#if FOC_TRACE_LEN > 0
+typedef struct
+{
+    uint16_t theta_hat;
+    uint16_t theta_used;
+    int16_t  omega_x256;    /* omega_q16 >> 8 */
+    int16_t  id, iq;        /* mA */
+    int16_t  vd, vq;        /* mV */
+    int16_t  flux_err;      /* Q14 */
+} foc_trace_t;
+volatile foc_trace_t foc_trace[FOC_TRACE_LEN];
+volatile uint16_t    foc_trace_n;
+#endif
+
+/* ------------------------------------------------------------- helpers */
+RAMFUNC static inline void outputs_enable(void)
+{
+    TIM1->BDTR |= TIM_MOE;
+}
+
+RAMFUNC static inline void outputs_disable(void)
+{
+    TIM1->BDTR &= (uint16_t)~TIM_MOE;
+}
+
+RAMFUNC static inline void write_regs(uint32_t cu, uint32_t cv, uint32_t cw, uint32_t trig_a, uint32_t trig_b)
+{
+    TIM1->CH1CVR = cu;
+    TIM1->CH2CVR = cv;
+    TIM1->CH3CVR = cw;
+    TIM2->CH3CVR = trig_a;     /* injected group: sample A, Vbus, NTC */
+    TIM2->CH1CVR = trig_b;     /* regular group: sample B             */
+}
+
+RAMFUNC static inline int32_t raw_to_ma(uint16_t raw)
+{
+    int32_t d = (int32_t)raw - m.i_offset_lsb;
+#if SHUNT_SIGN < 0
+    d = -d;
+#endif
+    return (d * I_MA_Q10) >> 10;
+}
+
+RAMFUNC static void reset_regulators(void)
+{
+    m.pi_d.integ_q16 = 0;
+    m.pi_q.integ_q16 = 0;
+    m.id_ref = 0;
+    m.iq_ref = 0;
+    m.vd = 0;
+    m.vq = 0;
+    m.pat[0] = m.pat[1] = m.pat[2] = 0;
+    m.desc[0].valid = 0;
+    m.desc[1].valid = 0;
+    m.desc[0].bridge = 0;
+    m.desc[1].bridge = 0;
+}
+
+RAMFUNC static void enter_fault(foc_fault_t f)
+{
+    int32_t imax = foc_abs(m.i_ph[0]);
+    if (foc_abs(m.i_ph[1]) > imax) imax = foc_abs(m.i_ph[1]);
+    if (foc_abs(m.i_ph[2]) > imax) imax = foc_abs(m.i_ph[2]);
+
+    outputs_disable();
+    if (m.state != FOC_FAULT)
+    {
+        m.fault_state   = (uint8_t)m.state;
+        m.fault_i_ma    = imax;
+        m.fault_vd_mv   = m.vd;
+        m.fault_id_ma   = m.id_filt_x16 >> I_FILTER_SHIFT;
+        m.fault_vbus_mv = m.vbus_mv;
+    }
+    m.state    = FOC_FAULT;
+    m.fault    = f;
+    m.fault_ms = m.ms;
+    reset_regulators();
+}
+
+RAMFUNC static void go_stopped(void)
+{
+    outputs_disable();
+    m.state       = FOC_STOPPED;
+    m.state_ticks = 0;
+    m.beep_left   = 0;
+    reset_regulators();
+}
+
+RAMFUNC static inline int32_t pi_step(pi_t *p, int32_t err, int32_t lim)
+{
+    int32_t out;
+
+    err = foc_clamp(err, -32767, 32767);
+    out = ((err * CC_KP_Q16) >> 16) + (p->integ_q16 >> 16);
+    if (out > lim)
+    {
+        out = lim;
+        if (err < 0) p->integ_q16 += err * CC_KI_Q16;   /* only unwind */
+    }
+    else if (out < -lim)
+    {
+        out = -lim;
+        if (err > 0) p->integ_q16 += err * CC_KI_Q16;
+    }
+    else
+    {
+        p->integ_q16 += err * CC_KI_Q16;
+    }
+    p->integ_q16 = foc_clamp(p->integ_q16, -(lim << 16), lim << 16);
+    return out;
+}
+
+/* ------------------------------------------------------------ observer
+ * Ortega-style flux observer on the stator flux (psi_a, psi_b), the rotor
+ * flux estimate is psi - L i. The radius is pulled to 1.0 pu each tick,
+ * a quadrature PLL on (psi - L i) gives the angle and the speed. */
+RAMFUNC static inline void observer_step(int32_t va_mv, int32_t vb_mv, int32_t ia_ma, int32_t ib_ma)
+{
+    int32_t ea  = va_mv - ((ia_ma * R_Q16) >> 16);
+    int32_t eb  = vb_mv - ((ib_ma * R_Q16) >> 16);
+    int32_t pca = foc_clamp(m.psi_a - ((ia_ma * K_LI_Q10) >> 10), -OBS_PSI_CLAMP_Q14, OBS_PSI_CLAMP_Q14);
+    int32_t pcb = foc_clamp(m.psi_b - ((ib_ma * K_LI_Q10) >> 10), -OBS_PSI_CLAMP_Q14, OBS_PSI_CLAMP_Q14);
+    int32_t e   = (OBS_ONE_SQ_Q28 - (pca * pca + pcb * pcb)) >> 14;    /* 1 - |psi_r|^2, Q14 */
+    int32_t s, c, err;
+
+    e = foc_clamp(e, -OBS_ONE_Q14, OBS_ONE_Q14);
+    m.psi_a += ((ea * K_EMF_Q10) >> 10) + ((pca * e) >> (14 + OBS_GAIN_SHIFT));
+    m.psi_b += ((eb * K_EMF_Q10) >> 10) + ((pcb * e) >> (14 + OBS_GAIN_SHIFT));
+    m.psi_a = foc_clamp(m.psi_a, -OBS_PSI_CLAMP_Q14, OBS_PSI_CLAMP_Q14);
+    m.psi_b = foc_clamp(m.psi_b, -OBS_PSI_CLAMP_Q14, OBS_PSI_CLAMP_Q14);
+    m.flux_err_q14 = (int16_t)e;
+
+    /* PLL: err = sin(theta - theta_hat) * |psi_r|, Q14 */
+    s   = foc_sin(m.theta_hat);
+    c   = foc_cos(m.theta_hat);
+    err = (pcb * c - pca * s) >> 15;
+    m.omega_q16 += (err * PLL_KI_Q20) >> 4;
+    m.theta_acc += (uint32_t)(m.omega_q16 + err * PLL_KP_Q16);
+    m.theta_hat  = (uint16_t)(m.theta_acc >> 16);
+}
+
+RAMFUNC static inline void observer_reset(uint16_t theta)
+{
+    m.psi_a       = (foc_cos(theta) * OBS_ONE_Q14) >> 15;
+    m.psi_b       = (foc_sin(theta) * OBS_ONE_Q14) >> 15;
+    m.theta_acc   = (uint32_t)theta << 16;
+    m.theta_hat   = theta;
+    m.omega_q16   = 0;
+    m.flux_err_q14 = 0;
+}
+
+/* ---------------------------------------------------------- modulation
+ * vd/vq (mV) -> three compare values + the two sampling triggers.
+ * Fills the descriptor of the period these registers will drive.
+ *
+ * Sampling windows. On the up-count, Vb = [c_lo, c_mid] and Va = [c_mid,
+ * c_hi] must both last at least SHUNT_MIN_WINDOW_TICKS (W). When they do
+ * not, a measurement pattern p is added to the nominal compare values:
+ * on an even tick p is computed from the nominal order (lo pushed down by
+ * W + d1, hi pushed up by W + d2, only for the short windows), on the odd
+ * tick the same pattern is applied negated. Every phase therefore gets
+ * +s then -s: the average voltage of each phase over two periods is
+ * exactly the nominal one, whatever the order of the phases. In the even
+ * period the windows are W + 2 d, in the odd one the two pushed phases
+ * swap sides around the middle one and the windows are W. The odd period
+ * reuses the nominal values of the even one, so this geometry is exact.
+ * SHUNT_PATTERN_MINIMAL pushes by W - d instead of W + d: the even period
+ * gets exactly W, the odd one is not measurable (currents held, sampling
+ * at half the PWM rate while a pattern runs). The pattern then fades out
+ * as the windows open instead of jumping from 2 W to nothing, and its
+ * amplitude over an electrical turn drops to about a third once the motor
+ * turns; at standstill both schemes push by W.
+ * (A per-phase "pay back next period" scheme was tried first: with three
+ * nearly equal voltages the pushed phases swap roles every period and the
+ * DC voltage is lost; the controller then sees nothing below ~1 V.) */
+RAMFUNC static void modulate(uint16_t theta, sample_desc_t *d)
+{
+    int32_t s = foc_sin(theta), c = foc_cos(theta);
+    int32_t va = (m.vd * c - m.vq * s) >> 15;
+    int32_t vb = (m.vd * s + m.vq * c) >> 15;
+    int32_t vb3 = (vb * FOC_SQRT3_Q14) >> 14;
+    int32_t v[3], nom[3], cc[3];
+    int32_t vmax, vmin, off, k;
+    uint8_t lo, mid, hi, t;
+    int32_t d1, d2;
+    uint8_t valid = 1;
+
+    v[PH_U] = va;
+    v[PH_V] = (-va + vb3) >> 1;
+    v[PH_W] = (-va - vb3) >> 1;
+
+    /* min/max injection: centres the three voltages in the bus */
+    vmax = v[0]; vmin = v[0];
+    if (v[1] > vmax) vmax = v[1];
+    if (v[2] > vmax) vmax = v[2];
+    if (v[1] < vmin) vmin = v[1];
+    if (v[2] < vmin) vmin = v[2];
+    off = -((vmax + vmin) >> 1);
+
+    k = m.k_tick_per_mv_q16;
+    for (t = 0; t < 3; t++)
+    {
+        nom[t] = (int32_t)(PWM_PERIOD_TICKS / 2U) + (((v[t] + off) * k) >> 16);
+        nom[t] = foc_clamp(nom[t], (int32_t)PWM_CCR_MIN, (int32_t)PWM_CCR_MAX);
+    }
+
+    if ((m.tick & 1U) == 0U)
+    {
+        /* even tick: new measurement pattern from the nominal order */
+        lo = 0; mid = 1; hi = 2;
+        if (nom[lo] > nom[mid]) { t = lo; lo = mid; mid = t; }
+        if (nom[mid] > nom[hi]) { t = mid; mid = hi; hi = t; }
+        if (nom[lo] > nom[mid]) { t = lo; lo = mid; mid = t; }
+        d1 = nom[mid] - nom[lo];
+        d2 = nom[hi] - nom[mid];
+        m.pat[0] = m.pat[1] = m.pat[2] = 0;
+#if SHUNT_PATTERN_MINIMAL
+        /* just enough to open both windows to W on this period; the odd
+         * period pays it back and is usually not measurable */
+        if (d1 < (int32_t)SHUNT_MIN_WINDOW_TICKS)
+        {
+            m.pat[lo] = (int16_t)-((int32_t)SHUNT_MIN_WINDOW_TICKS - d1);
+        }
+        if (d2 < (int32_t)SHUNT_MIN_WINDOW_TICKS)
+        {
+            m.pat[hi] = (int16_t)((int32_t)SHUNT_MIN_WINDOW_TICKS - d2);
+        }
+#else
+        if (d1 < (int32_t)SHUNT_MIN_WINDOW_TICKS)
+        {
+            m.pat[lo] = (int16_t)-((int32_t)SHUNT_MIN_WINDOW_TICKS + d1);
+        }
+        if (d2 < (int32_t)SHUNT_MIN_WINDOW_TICKS)
+        {
+            m.pat[hi] = (int16_t)((int32_t)SHUNT_MIN_WINDOW_TICKS + d2);
+        }
+#endif
+        m.nom_hold[0] = (int16_t)nom[0];
+        m.nom_hold[1] = (int16_t)nom[1];
+        m.nom_hold[2] = (int16_t)nom[2];
+    }
+    else
+    {
+        /* odd tick: same pattern negated, zero mean over the pair. The
+         * pattern is only the mirror of the even one around the SAME nominal
+         * values: with fresh ones (rotation, or the PI answering the pattern
+         * ripple) the windows of the odd period shrink by the drift and the
+         * period is lost. So while a pattern runs the voltage is updated
+         * every other period. The minimal pattern does not sample the odd
+         * period: it keeps the fresh values. */
+#if !SHUNT_PATTERN_MINIMAL
+        if (m.pat[0] | m.pat[1] | m.pat[2])
+        {
+            nom[0] = m.nom_hold[0];
+            nom[1] = m.nom_hold[1];
+            nom[2] = m.nom_hold[2];
+        }
+#endif
+        m.pat[0] = (int16_t)-m.pat[0];
+        m.pat[1] = (int16_t)-m.pat[1];
+        m.pat[2] = (int16_t)-m.pat[2];
+    }
+
+    for (t = 0; t < 3; t++)
+    {
+        cc[t] = nom[t] + m.pat[t];
+        if (cc[t] < (int32_t)PWM_CCR_MIN || cc[t] > (int32_t)PWM_CCR_MAX)
+        {
+            cc[t] = foc_clamp(cc[t], (int32_t)PWM_CCR_MIN, (int32_t)PWM_CCR_MAX);
+            valid = 0;                           /* pattern clipped: windows and mean both off */
+        }
+    }
+
+    /* actual order decides which phase each sample belongs to */
+    lo = 0; mid = 1; hi = 2;
+    if (cc[lo] > cc[mid]) { t = lo; lo = mid; mid = t; }
+    if (cc[mid] > cc[hi]) { t = mid; mid = hi; hi = t; }
+    if (cc[lo] > cc[mid]) { t = lo; lo = mid; mid = t; }
+    d1 = cc[mid] - cc[lo];
+    d2 = cc[hi] - cc[mid];
+    if (d1 < (int32_t)SHUNT_MIN_WINDOW_TICKS - 2 || d2 < (int32_t)SHUNT_MIN_WINDOW_TICKS - 2)
+    {
+        valid = 0;                               /* one window still too short (odd tick of a mixed case) */
+    }
+
+    write_regs((uint32_t)cc[PH_U], (uint32_t)cc[PH_V], (uint32_t)cc[PH_W],
+               (uint32_t)(cc[mid] + (int32_t)SHUNT_TRIG_DELAY_TICKS + TIM2_SKEW_TICKS),
+               (uint32_t)(cc[lo] + (int32_t)SHUNT_TRIG_DELAY_TICKS + TIM2_SKEW_TICKS));
+
+    /* voltage really applied (observer input): Clarke of the compare values */
+    {
+        int32_t ta = ((2 * cc[PH_U] - cc[PH_V] - cc[PH_W]) * 21845) >> 16;    /* / 3      */
+        int32_t tb = ((cc[PH_V] - cc[PH_W]) * 37837) >> 16;                   /* / sqrt 3 */
+        int32_t kv = m.k_mv_per_tick_q12;
+        d->va_mv = (int16_t)foc_clamp((ta * kv) >> 12, -32767, 32767);
+        d->vb_mv = (int16_t)foc_clamp((tb * kv) >> 12, -32767, 32767);
+    }
+    d->ph_max = hi;
+    d->ph_min = lo;
+    d->valid  = valid;
+    d->bridge = 1;
+    if (!valid) m.sample_invalid++;
+}
+
+/* ------------------------------------------------------ control tick */
+RAMFUNC static void control(uint16_t raw_a, uint16_t raw_b, uint8_t both_ok)
+{
+    sample_desc_t *d = &m.desc[m.tick & 1U];
+    uint8_t  bridge_on;
+    uint16_t theta = 0;
+    int32_t  vlim, vbus;
+
+    /* ---- measurements of the period that just ended ---- */
+    vbus = (int32_t)(((uint32_t)m.vbus_raw * VBUS_MV_Q10) >> 10);
+    m.vbus_filt_x16 += (uint32_t)vbus - (m.vbus_filt_x16 >> VBUS_FILTER_SHIFT);
+    m.vbus_mv = (uint16_t)(m.vbus_filt_x16 >> VBUS_FILTER_SHIFT);
+
+    m.cur_ok = 0;
+    if (d->bridge)
+    {
+        if (both_ok && d->valid)
+        {
+            int32_t ia_ma = raw_to_ma(raw_a);
+            int32_t ib_ma = raw_to_ma(raw_b);
+            uint8_t mid   = (uint8_t)(3U - d->ph_max - d->ph_min);
+
+            m.i_a_ma = ia_ma;
+            m.i_b_ma = ib_ma;
+            m.i_ph[d->ph_max] = ia_ma;
+            m.i_ph[d->ph_min] = -ib_ma;
+            m.i_ph[mid]       = ib_ma - ia_ma;
+            m.miss_run = 0;
+            m.cur_ok   = 1;
+
+            if (foc_abs(ia_ma) > I_SW_FAULT_MA || foc_abs(ib_ma) > I_SW_FAULT_MA)
+            {
+                if (++m.oc_count >= I_SW_FAULT_SAMPLES)
+                {
+                    enter_fault(FOC_FAULT_SW_OVERCURRENT);
+                }
+            }
+            else
+            {
+                m.oc_count = 0;
+            }
+        }
+        else if (!both_ok)
+        {
+            m.sample_miss++;
+            if (++m.miss_run > SAMPLE_MISS_MAX && m.state != FOC_PRECHARGE)
+            {
+                enter_fault(FOC_FAULT_SAMPLE);
+            }
+        }
+        /* bus sag while driving */
+        if (vbus < VBUS_SAG_FAULT_MV)
+        {
+            if (++m.sag_count >= VBUS_SAG_SAMPLES) enter_fault(FOC_FAULT_UNDERVOLTAGE);
+        }
+        else
+        {
+            m.sag_count = 0;
+        }
+    }
+    else
+    {
+        m.i_ph[0] = m.i_ph[1] = m.i_ph[2] = 0;
+        m.i_a_ma  = raw_to_ma(raw_a);
+        m.i_b_ma  = raw_to_ma(raw_b);
+        m.sag_count = 0;
+        if (m.cal_count)
+        {
+            m.cal_sum += raw_a + raw_b;
+            m.cal_count--;
+            if (m.cal_count == 0)
+            {
+                m.i_offset_lsb = (int32_t)(m.cal_sum >> CAL_SHIFT);
+            }
+        }
+    }
+
+    /* Clarke (amplitude invariant) */
+    {
+        int32_t iu = foc_clamp(m.i_ph[PH_U], -I_CLAMP_MA, I_CLAMP_MA);
+        int32_t iv = foc_clamp(m.i_ph[PH_V], -I_CLAMP_MA, I_CLAMP_MA);
+        m.ia = iu;
+        m.ib = ((iu + 2 * iv) * FOC_INV_SQRT3_Q15) >> 15;
+    }
+
+    /* observer on the sampled period (voltage and current of the same
+     * period). It runs on every driven period: when the samples of a period
+     * are unusable the currents of the previous one stand in. Skipping it
+     * instead stalls the PLL angle for a period, and the speed estimate
+     * grows by the ratio of skipped periods (seen 2026-11-13: twice the
+     * forced speed with every other period invalid, no hand-off). */
+    if (d->bridge && (m.state == FOC_ALIGN || m.state == FOC_RAMP || m.state == FOC_RUN))
+    {
+        observer_step(d->va_mv, d->vb_mv, m.ia, m.ib);
+    }
+
+    /* ---- state machine: angle and current references for period k+1 ---- */
+    bridge_on = 1;
+    switch (m.state)
+    {
+    case FOC_PRECHARGE:
+        if (m.state_ticks == 0)
+        {
+            outputs_enable();
+        }
+        write_regs(PRECHARGE_CCR, PRECHARGE_CCR, PRECHARGE_CCR, TRIG_A_DEFAULT, TRIG_B_DEFAULT);
+        d->bridge = 0;                          /* no window to sample */
+        d->valid  = 0;
+        if (++m.state_ticks >= MS_TO_TICKS(PRECHARGE_MS))
+        {
+            m.state         = m.beep_left ? FOC_BEEP : FOC_ALIGN;
+            m.state_ticks   = 0;
+            m.theta_ol_acc  = 0;
+            m.omega_ol_q16  = 0;
+            m.handoff_cnt   = 0;
+            m.iq_cap_ma     = I_MAX_MA;
+            m.pat[0] = m.pat[1] = m.pat[2] = 0;
+            m.id_prev       = 0;
+            m.iq_prev       = 0;
+#if FOC_PROBE_ALIGN_MV
+            m.probe_vd_q8   = 0;
+#endif
+            reset_regulators();
+            observer_reset(0);
+        }
+        return;
+
+    case FOC_ALIGN:
+        if (m.throttle == 0U)
+        {
+            go_stopped();                       /* throttle released during the start: coast */
+            bridge_on = 0;
+            break;
+        }
+        theta    = (uint16_t)(m.theta_ol_acc >> 16);
+        m.iq_ref = 0;
+        if (m.id_ref < START_I_MA) m.id_ref += START_I_STEP_MA;
+#if FOC_PROBE_ALIGN_MV
+        if (m.cur_ok)
+        {
+            m.probe_sum_a += m.i_a_ma;
+            m.probe_sum_b += m.i_b_ma;
+            if (++m.probe_n >= 1024U)
+            {
+                m.probe_ia_avg = m.probe_sum_a >> 10;
+                m.probe_ib_avg = m.probe_sum_b >> 10;
+                m.probe_sum_a  = 0;
+                m.probe_sum_b  = 0;
+                m.probe_n      = 0;
+            }
+        }
+        m.state_ticks++;                        /* probe: stay here */
+        if (0)
+#else
+        if (++m.state_ticks >= MS_TO_TICKS(START_ALIGN_MS))
+#endif
+        {
+            m.state       = FOC_RAMP;
+            m.state_ticks = 0;
+            m.id_ref      = START_I_MA;
+        }
+        break;
+
+    case FOC_RAMP:
+    {
+        int32_t w_ol_abs, diff;
+
+        if (m.throttle == 0U)
+        {
+            go_stopped();                       /* throttle released during the start: coast */
+            bridge_on = 0;
+            break;
+        }
+        m.omega_ol_q16 += m.reverse ? -START_ACCEL_WQ16_PER_TICK : START_ACCEL_WQ16_PER_TICK;
+        m.theta_ol_acc += (uint32_t)m.omega_ol_q16;
+        theta    = (uint16_t)(m.theta_ol_acc >> 16);
+        m.id_ref = START_I_MA;
+        m.iq_ref = 0;
+
+        w_ol_abs = foc_abs(m.omega_ol_q16);
+        diff     = foc_abs(m.omega_q16 - m.omega_ol_q16);
+        if (w_ol_abs >= W_HANDOFF && diff < (w_ol_abs >> START_HANDOFF_TOL_SHIFT))
+        {
+            if (++m.handoff_cnt >= MS_TO_TICKS(START_HANDOFF_MS))
+            {
+                /* the rotor follows the forced vector: hand over to the observer */
+                m.state         = FOC_RUN;
+                m.state_ticks   = 0;
+                m.stall_ticks   = 0;
+                m.desync_ticks  = 0;
+                m.stop_ticks    = 0;
+                m.id_ref        = 0;
+                m.iq_ref        = m.reverse ? -START_I_MA : START_I_MA;
+                /* the voltage was on the forced d axis, close to the real q axis */
+                m.pi_q.integ_q16 = m.reverse ? -m.pi_d.integ_q16 : m.pi_d.integ_q16;
+                m.pi_d.integ_q16 = 0;
+                theta = m.theta_hat;
+            }
+        }
+        else
+        {
+            m.handoff_cnt = 0;
+        }
+        if (++m.state_ticks > MS_TO_TICKS(START_TIMEOUT_MS))
+        {
+            enter_fault(FOC_FAULT_STALL);
+            return;
+        }
+        break;
+    }
+
+    case FOC_RUN:
+    {
+        int32_t spd = foc_abs(m.omega_q16);
+        int32_t target, imax;
+        int32_t adv = ((m.omega_q16 >> 4) * FOC_ANGLE_ADV_Q2) >> 14;
+
+        theta    = (uint16_t)(m.theta_hat + adv);
+        m.id_ref = 0;
+
+        /* governor: speed ceiling and phase-current fold-back */
+        imax = foc_abs(m.i_ph[0]);
+        if (foc_abs(m.i_ph[1]) > imax) imax = foc_abs(m.i_ph[1]);
+        if (foc_abs(m.i_ph[2]) > imax) imax = foc_abs(m.i_ph[2]);
+        if (spd > W_MAX || imax > I_FOLD_MA)
+        {
+            /* down to zero: with a floor above the throttle current an
+             * unloaded motor ignores the ceiling and runs to the voltage limit */
+            m.iq_cap_ma -= GOV_STEP_MA;
+            if (m.iq_cap_ma < 0) m.iq_cap_ma = 0;
+        }
+        else if (m.iq_cap_ma < I_MAX_MA)
+        {
+            m.iq_cap_ma += GOV_STEP_MA;
+        }
+        target = m.iq_target_ma;
+        target = foc_clamp(target, -m.iq_cap_ma, m.iq_cap_ma);
+        if (m.reverse) target = -target;
+        if (m.iq_ref < target)
+        {
+            m.iq_ref += IQ_SLEW_MA_PER_TICK;
+            if (m.iq_ref > target) m.iq_ref = target;
+        }
+        else if (m.iq_ref > target)
+        {
+            m.iq_ref -= IQ_SLEW_MA_PER_TICK;
+            if (m.iq_ref < target) m.iq_ref = target;
+        }
+
+        /* supervision */
+        if (spd < W_MIN_RUN)
+        {
+            if (++m.stall_ticks > MS_TO_TICKS(STALL_MS))
+            {
+                enter_fault(FOC_FAULT_STALL);
+                return;
+            }
+        }
+        else
+        {
+            m.stall_ticks = 0;
+        }
+        if (foc_abs(m.flux_err_q14) > OBS_FLUX_ERR_MAX_Q14)
+        {
+            if (++m.desync_ticks > MS_TO_TICKS(OBS_DESYNC_MS))
+            {
+                enter_fault(FOC_FAULT_DESYNC);
+                return;
+            }
+        }
+        else
+        {
+            m.desync_ticks = 0;
+        }
+        if (m.throttle == 0U)
+        {
+            if (++m.stop_ticks >= MS_TO_TICKS(STOP_THROTTLE_MS))
+            {
+                go_stopped();
+                bridge_on = 0;
+            }
+        }
+        else
+        {
+            m.stop_ticks = 0;
+        }
+        break;
+    }
+
+    case FOC_BEEP:
+        theta    = 0;
+        m.iq_ref = 0;
+        if (++m.beep_cnt >= m.beep_half)
+        {
+            m.beep_cnt = 0;
+            m.beep_pol ^= 1U;
+        }
+        m.id_ref = m.beep_pol ? BEEP_I_MA : -BEEP_I_MA;
+        if (m.beep_left == 0U || --m.beep_left == 0U)
+        {
+            go_stopped();
+            bridge_on = 0;
+        }
+        break;
+
+    case FOC_STOPPED:
+    case FOC_FAULT:
+    default:
+        bridge_on = 0;
+        break;
+    }
+
+    if (!bridge_on)
+    {
+        /* bridge off: keep the default triggers so the offset can be read */
+        write_regs(PWM_CCR_MIN, PWM_CCR_MIN, PWM_CCR_MIN, TRIG_A_DEFAULT, TRIG_B_DEFAULT);
+        d->bridge = 0;
+        d->valid  = 0;
+        return;
+    }
+
+    /* ---- Park, regulators, modulation ---- */
+    {
+        int32_t s = foc_sin(theta), c = foc_cos(theta);
+        int32_t ia = m.ia >> 1, ib = m.ib >> 1;
+        m.id = (ia * c + ib * s) >> 14;
+        m.iq = (ib * c - ia * s) >> 14;
+    }
+    m.id_filt_x16 += m.id - (m.id_filt_x16 >> I_FILTER_SHIFT);
+    m.iq_filt_x16 += m.iq - (m.iq_filt_x16 >> I_FILTER_SHIFT);
+
+    vlim = ((int32_t)m.vbus_mv * V_LIM_Q16) >> 16;
+#if FOC_PROBE_ALIGN_MV
+    if (m.state == FOC_ALIGN)
+    {
+        /* open loop, PI bypassed, voltage ramped from 0. The ramp holds once
+         * the measured current reaches FOC_PROBE_I_MAX_MA (theta = 0: the d
+         * current is the phase U current) */
+        if (m.probe_vd_q8 < (FOC_PROBE_ALIGN_MV << 8)
+            && foc_abs(m.id_filt_x16 >> I_FILTER_SHIFT) < FOC_PROBE_I_MAX_MA)
+        {
+            m.probe_vd_q8 += FOC_PROBE_RAMP_Q8;
+        }
+        m.vd = m.probe_vd_q8 >> 8;
+        m.vq = 0;
+    }
+    else
+#endif
+    {
+        /* mean of two periods: the pattern ripple reaches the samples with
+         * opposite signs on even and odd periods (about +/- 2 A on an 8 uH
+         * motor), the mean removes that 10 kHz component from the loop */
+        int32_t id_avg = (m.id + m.id_prev) >> 1;
+        int32_t iq_avg = (m.iq + m.iq_prev) >> 1;
+        m.vd = pi_step(&m.pi_d, m.id_ref - id_avg, (vlim * VD_LIM_SHIFT_NUM) >> 3);
+        m.vq = pi_step(&m.pi_q, m.iq_ref - iq_avg, (vlim * VQ_LIM_Q14) >> 14);
+    }
+    m.id_prev = m.id;
+    m.iq_prev = m.iq;
+    m.theta_used = theta;
+    modulate(theta, d);
+
+#if FOC_TRACE_LEN > 0
+    if ((m.tick & ((1U << FOC_TRACE_DIV_SHIFT) - 1U)) == 0U && m.state != FOC_BEEP)
+    {
+        volatile foc_trace_t *e = &foc_trace[foc_trace_n % FOC_TRACE_LEN];
+        e->theta_hat  = m.theta_hat;
+        e->theta_used = theta;
+        e->omega_x256 = (int16_t)foc_clamp(m.omega_q16 >> 8, -32767, 32767);
+        e->id         = (int16_t)foc_clamp(m.id, -32767, 32767);
+        e->iq         = (int16_t)foc_clamp(m.iq, -32767, 32767);
+        e->vd         = (int16_t)m.vd;
+        e->vq         = (int16_t)m.vq;
+        e->flux_err   = m.flux_err_q14;
+        foc_trace_n++;
+    }
+#endif
+}
+
+/* ------------------------------------------------------------ interrupts */
+void TIM1_UP_IRQHandler(void) __attribute__((interrupt("WCH-Interrupt-fast")));
+void TIM1_BRK_IRQHandler(void) __attribute__((interrupt("WCH-Interrupt-fast")));
+
+RAMFUNC void TIM1_UP_IRQHandler(void)
+{
+    uint32_t stat;
+    uint16_t raw_a, raw_b, t;
+    uint8_t  both_ok;
+
+    TIM1->INTFR = (uint16_t)~TIM_UIF;
+    if (TIM1->CTLR1 & TIM_DIR)
+    {
+        /* Update event at the top: the repetition counter is out of phase
+         * (seen once right after the start). With the bridge off, restart
+         * the count at the bottom; with the bridge on the samples would land
+         * in the wrong vectors, so stop. */
+        m.phase_err++;
+        if (m.state == FOC_STOPPED || m.state == FOC_FAULT)
+        {
+            TIM1->SWEVGR = TIM_UG;          /* CNT = 0, counting up, RPTCR reloaded */
+        }
+        else
+        {
+            enter_fault(FOC_FAULT_SAMPLE);
+        }
+        return;
+    }
+
+    /* samples of the period that just ended */
+    m.tim2_cnt_at_isr = (uint16_t)TIM2->CNT;
+    m.tim1_cnt_at_isr = (uint16_t)TIM1->CNT;
+    stat       = ADC1->STATR;
+    m.stat_seen |= stat;
+    raw_a      = (uint16_t)ADC1->IDATAR1;
+    m.vbus_raw = (uint16_t)ADC1->IDATAR2;
+    m.ntc_raw  = (uint16_t)ADC1->IDATAR3;
+    raw_b      = (uint16_t)ADC1->RDATAR;
+    ADC1->STATR = ~(uint32_t)(ADC_EOC | ADC_JEOC | ADC_JSTRT | ADC_STRT);
+    both_ok    = (uint8_t)(((stat & ADC_JEOC) != 0U) && ((stat & ADC_EOC) != 0U));
+    if (both_ok) m.sample_ok++;
+
+    m.loop_alive = 1;
+    if (++m.ms_acc >= (CTRL_TICK_HZ / 1000U))
+    {
+        m.ms_acc = 0;
+        m.ms++;
+    }
+
+    control(raw_a, raw_b, both_ok);
+
+    /* overrun accounting: a lost tick shows as a pending update flag */
+    m.tick++;
+    if ((m.tick & (OVR_WINDOW_TICKS - 1U)) == 0U)
+    {
+        if (m.ovr_win > OVR_WINDOW_MAX && m.state != FOC_STOPPED && m.state != FOC_FAULT)
+        {
+            enter_fault(FOC_FAULT_OVERRUN);
+        }
+        m.ovr_win = 0;
+    }
+    t = TIM1->CNT;
+    if (TIM1->CTLR1 & TIM_DIR) t = (uint16_t)(2U * PWM_PERIOD_TICKS - t);
+    if (t > m.isr_max) m.isr_max = t;
+    if (TIM1->INTFR & TIM_UIF)
+    {
+        m.overrun++;
+        m.ovr_win++;
+    }
+}
+
+void TIM1_BRK_IRQHandler(void)
+{
+    TIM1->INTFR = (uint16_t)~TIM_FLAG_Break;
+    /* MOE is already cleared by hardware; record it. */
+    enter_fault(FOC_FAULT_HW_OVERCURRENT);
+}
+
+/* ---------------------------------------------------------- init blocks */
+static void gpio_init(void)
+{
+    GPIO_InitTypeDef g = {0};
+
+    RCC_PB2PeriphClockCmd(RCC_PB2Periph_AFIO | RCC_PB2Periph_GPIOA | RCC_PB2Periph_GPIOB
+                          | RCC_PB2Periph_GPIOC | RCC_PB2Periph_GPIOD, ENABLE);
+
+    /* Gate driver: the internal pre-driver inputs are the GPIO pads
+     * PA0/PA2/PD0 (LIN) and PA3/PB0/PB1 (HIN): TIM1 alternate-function
+     * push-pull outputs, remap 0100b. */
+    GPIO_PinRemapConfig(BOARD_TIM1_REMAP, ENABLE);
+    g.GPIO_Mode  = GPIO_Mode_AF_PP;
+    g.GPIO_Speed = GPIO_Speed_30MHz;
+    g.GPIO_Pin = BOARD_HS_U_PIN; GPIO_Init(BOARD_HS_U_PORT, &g);
+    g.GPIO_Pin = BOARD_HS_V_PIN; GPIO_Init(BOARD_HS_V_PORT, &g);
+    g.GPIO_Pin = BOARD_HS_W_PIN; GPIO_Init(BOARD_HS_W_PORT, &g);
+    g.GPIO_Pin = BOARD_LS_U_PIN; GPIO_Init(BOARD_LS_U_PORT, &g);
+    g.GPIO_Pin = BOARD_LS_V_PIN; GPIO_Init(BOARD_LS_V_PORT, &g);
+    g.GPIO_Pin = BOARD_LS_W_PIN; GPIO_Init(BOARD_LS_W_PORT, &g);
+
+    /* Break pin PB3 is unconnected; the brake source is internal (CMP2). */
+    g.GPIO_Mode = GPIO_Mode_IPD;
+    g.GPIO_Pin  = BOARD_BKIN_PIN; GPIO_Init(BOARD_BKIN_PORT, &g);
+
+    /* Analog inputs (the BEMF dividers are unused by the FOC but must not float as digital inputs) */
+    g.GPIO_Mode = GPIO_Mode_AIN;
+    g.GPIO_Pin = BOARD_BEMF_U_PIN;  GPIO_Init(BOARD_BEMF_U_PORT, &g);
+    g.GPIO_Pin = BOARD_BEMF_V_PIN;  GPIO_Init(BOARD_BEMF_V_PORT, &g);
+    g.GPIO_Pin = BOARD_BEMF_W_PIN;  GPIO_Init(BOARD_BEMF_W_PORT, &g);
+    g.GPIO_Pin = BOARD_VBAT_PIN;    GPIO_Init(BOARD_VBAT_PORT, &g);
+    g.GPIO_Pin = BOARD_NTC_PIN;     GPIO_Init(BOARD_NTC_PORT, &g);
+    g.GPIO_Pin = BOARD_SHUNT_P_PIN; GPIO_Init(BOARD_SHUNT_P_PORT, &g);
+    g.GPIO_Pin = BOARD_SHUNT_N_PIN; GPIO_Init(BOARD_SHUNT_N_PORT, &g);
+}
+
+static void pga_init(void)
+{
+    OPA_InitTypeDef o;
+
+    OPA_StructInit(&o);
+    o.Mode      = OUT_CMP2_ONLY;        /* MODE1 = 11b: output stays internal (ADC IN9 + CMP2),
+                                           PD4 remains a free ADC input        */
+    o.PSEL      = CHP1;                 /* OPA_P1 = PD7 = shunt +              */
+    o.NSEL      = CHN_PGA_16xIN;        /* differential PGA, gain 16           */
+    o.FB        = FB_ON;                /* internal feedback network           */
+    o.PGADIF    = PGADIF_ON;            /* N input = OPA_N2 = PA4 = shunt -    */
+    o.PGA_VBEN  = PGA_VBEN_ON;          /* output biased to VDD/2: bipolar     */
+    o.PGA_VBSEL = PGA_VBSEL_VDD_DIV2;
+    o.VBCMPSEL  = VBCMPSEL_Mode_0;      /* CMP2 threshold about VDD*30/33      */
+    o.OPA_HS    = HS_ON;                /* fast settling for PWM-rate sampling */
+
+    OPA_Unlock();
+    OPA_Init(&o);
+    OPA_Cmd(ENABLE);
+
+    /* CMP2 compares the PGA output with its internal reference and feeds the
+     * TIM1 break input directly: hardware over-current, about 66 A. */
+    OPA_CMP_Unlock();
+#if HW_OC_BREAK_ENABLE
+    OPA_CMP_FILT_LEN_Config(CMP_FILT_Len_1);
+    OPA_CMP_FILT_Cmd(ENABLE);
+    OPA_CMP_TIM1_BKINConfig(TIM1_Brake_Source_CMP2);
+    OPA_CMP_Cmd(CMP2, ENABLE);
+#else
+#error "HW_OC_BREAK_ENABLE must stay 1 (a motor burned with it off)"
+#endif
+}
+
+static void tim1_init(void)
+{
+    TIM_TimeBaseInitTypeDef tb  = {0};
+    TIM_OCInitTypeDef       oc  = {0};
+    TIM_BDTRInitTypeDef     bd  = {0};
+
+    RCC_PB2PeriphClockCmd(RCC_PB2Periph_TIM1, ENABLE);
+
+    tb.TIM_Prescaler         = 0;
+    tb.TIM_CounterMode       = TIM_CounterMode_CenterAligned2;
+    tb.TIM_Period            = PWM_PERIOD_TICKS;
+    tb.TIM_ClockDivision     = TIM_CKD_DIV1;
+    /* one update event per PWM period (every second over/underflow), at the bottom */
+    tb.TIM_RepetitionCounter = 1;
+    TIM_TimeBaseInit(TIM1, &tb);
+
+    oc.TIM_OCMode       = TIM_OCMode_PWM1;
+    oc.TIM_OutputState  = TIM_OutputState_Enable;
+    oc.TIM_OutputNState = TIM_OutputNState_Enable;
+    oc.TIM_Pulse        = PWM_CCR_MIN;
+    oc.TIM_OCPolarity   = TIM_OCPolarity_High;
+    oc.TIM_OCNPolarity  = TIM_OCNPolarity_High;
+    oc.TIM_OCIdleState  = TIM_OCIdleState_Reset;
+    oc.TIM_OCNIdleState = TIM_OCNIdleState_Reset;
+    TIM_OC1Init(TIM1, &oc);
+    TIM_OC2Init(TIM1, &oc);
+    TIM_OC3Init(TIM1, &oc);
+    TIM_OC1PreloadConfig(TIM1, TIM_OCPreload_Enable);
+    TIM_OC2PreloadConfig(TIM1, TIM_OCPreload_Enable);
+    TIM_OC3PreloadConfig(TIM1, TIM_OCPreload_Enable);
+
+    /* CH4 is left unused: with remap 4 it lands on PD1 = SWIO. Both ADC
+     * triggers come from TIM2 (see tim2_init). */
+
+    bd.TIM_OSSRState       = TIM_OSSRState_Enable;
+    bd.TIM_OSSIState       = TIM_OSSIState_Enable;    /* MOE = 0: outputs driven to idle (low) */
+    bd.TIM_LOCKLevel       = TIM_LOCKLevel_OFF;
+    bd.TIM_DeadTime        = PWM_DEAD_TIME_TICKS;
+    bd.TIM_Break           = TIM_Break_Enable;
+    bd.TIM_BreakPolarity   = TIM_BreakPolarity_High;  /* CMP2 output high = over-current */
+    bd.TIM_AutomaticOutput = TIM_AutomaticOutput_Disable;
+    TIM_BDTRConfig(TIM1, &bd);
+
+    /* TRGO = update: resets TIM2 at every bottom */
+    TIM_SelectOutputTrigger(TIM1, TIM_TRGOSource_Update);
+    TIM_SelectMasterSlaveMode(TIM1, TIM_MasterSlaveMode_Enable);
+    TIM_ARRPreloadConfig(TIM1, ENABLE);
+
+    TIM_ClearFlag(TIM1, TIM_FLAG_Break | TIM_FLAG_Update);
+    TIM_ITConfig(TIM1, TIM_IT_Break, ENABLE);
+    TIM_ITConfig(TIM1, TIM_IT_Update, ENABLE);
+    /* bit 7 = preemption (nesting enabled in the startup code): the control
+     * loop preempts everything else, break and RC input do not preempt it */
+    NVIC_SetPriority(TIM1_UP_IRQn, 0x00);
+    NVIC_SetPriority(TIM1_BRK_IRQn, 0x80);
+    NVIC_EnableIRQ(TIM1_BRK_IRQn);
+    NVIC_EnableIRQ(TIM1_UP_IRQn);
+
+    outputs_disable();
+    /* the counter is started by foc_init() once TIM2 and the ADC are ready */
+}
+
+static void tim2_init(void)
+{
+    TIM_TimeBaseInitTypeDef tb = {0};
+    TIM_OCInitTypeDef       oc = {0};
+
+    RCC_PB1PeriphClockCmd(RCC_PB1Periph_TIM2, ENABLE);
+
+    /* free up-counter, same clock as TIM1, reset by TIM1 TRGO (ITR0) at
+     * every bottom: TIM2 CNT = time since the bottom. No remap, no pin. */
+    tb.TIM_Prescaler     = 0;
+    tb.TIM_CounterMode   = TIM_CounterMode_Up;
+    tb.TIM_Period        = 0xFFFF;
+    tb.TIM_ClockDivision = TIM_CKD_DIV1;
+    TIM_TimeBaseInit(TIM2, &tb);
+    TIM_SelectInputTrigger(TIM2, TIM_TS_ITR0);
+    TIM_SelectSlaveMode(TIM2, TIM_SlaveMode_Reset);
+
+    /* CH1: ADC regular trigger (sample B), CH3: ADC injected trigger
+     * (sample A, Vbus, NTC). The compare event only reaches the ADC trigger
+     * input when the channel output is enabled (CCxE = 1, as on the STM32F1
+     * timers this one is modelled on). No pin is in alternate-function mode
+     * for TIM2, so nothing is driven outside the chip.
+     * PWM mode 2: the ADC starts on the RISING edge of the trigger only
+     * (RM 9.2.3). In mode 2 the output is low from the TIM2 reset up to the
+     * compare value and rises at the match. Mode 1 is the opposite: its only
+     * rising edge is at the reset, i.e. at the bottom of TIM1 inside V7,
+     * where the shunt carries no current whatever the compare values.
+     * adc_trigger_selftest() checks the instant at every boot. */
+    oc.TIM_OCMode      = TIM_OCMode_PWM2;
+    oc.TIM_OutputState = TIM_OutputState_Enable;
+    oc.TIM_OCPolarity  = TIM_OCPolarity_High;
+    oc.TIM_Pulse       = TRIG_B_DEFAULT;
+    TIM_OC1Init(TIM2, &oc);
+    oc.TIM_Pulse       = TRIG_A_DEFAULT;
+    TIM_OC3Init(TIM2, &oc);
+    TIM_OC1PreloadConfig(TIM2, TIM_OCPreload_Enable);   /* latched by the reset (update) */
+    TIM_OC3PreloadConfig(TIM2, TIM_OCPreload_Enable);
+    TIM_Cmd(TIM2, ENABLE);
+}
+
+static void adc_init(void)
+{
+    ADC_InitTypeDef a = {0};
+
+    RCC_PB2PeriphClockCmd(RCC_PB2Periph_ADC1, ENABLE);
+    RCC_ADCCLKConfig(RCC_PCLK2_Div2);     /* 24 MHz */
+
+    a.ADC_Mode               = ADC_Mode_Independent;
+    a.ADC_ScanConvMode       = ENABLE;
+    a.ADC_ContinuousConvMode = DISABLE;
+    a.ADC_ExternalTrigConv   = ADC_ExternalTrigConv_T2_CC1;   /* sample B */
+    a.ADC_DataAlign          = ADC_DataAlign_Right;
+    a.ADC_NbrOfChannel       = 1;
+    ADC_Init(ADC1, &a);
+
+    /* regular group: shunt in the two-high-sides vector */
+    ADC_RegularChannelConfig(ADC1, BOARD_SHUNT_ADC_CH, 1, ADC_SHUNT_SAMPLE);
+    ADC_ExternalTrigConvCmd(ADC1, ENABLE);
+
+    /* injected group, TIM2 CC3 in the one-high-side vector:
+     *   1: shunt (sample A)   2: bus voltage   3: NTC
+     * sample times are per channel and must be set for every channel used */
+    ADC_InjectedSequencerLengthConfig(ADC1, 3);
+    ADC_InjectedChannelConfig(ADC1, BOARD_SHUNT_ADC_CH, 1, ADC_SHUNT_SAMPLE);
+    ADC_InjectedChannelConfig(ADC1, BOARD_VBAT_ADC_CH,  2, ADC_SLOW_SAMPLE);
+    ADC_InjectedChannelConfig(ADC1, BOARD_NTC_ADC_CH,   3, ADC_SLOW_SAMPLE);
+    ADC_ExternalTrigInjectedConvConfig(ADC1, ADC_ExternalTrigInjecConv_T2_CC3);
+    ADC_ExternalTrigInjectedConvCmd(ADC1, ENABLE);
+
+    ADC_ClearFlag(ADC1, ADC_FLAG_JEOC | ADC_FLAG_EOC);
+    /* normal mode: the reset default (low power) is meant for < 1 Msps */
+    ADC1->CTLR3 &= ~ADC_LP;
+    ADC_Cmd(ADC1, ENABLE);
+    Delay_Us(20);                          /* tSTAB after power-up */
+}
+
+static void adc_selftest_run(void)
+{
+    static const uint8_t ch[4] = { BOARD_BEMF_U_ADC_CH, BOARD_VBAT_ADC_CH, BOARD_NTC_ADC_CH, BOARD_SHUNT_ADC_CH };
+    /* The sample time is per channel and shared by the regular and the
+     * injected group: the long one used here must not stay on Vbus and NTC,
+     * or the injected sequence of the control loop lasts 1056 ticks instead
+     * of 320. */
+    uint32_t samptr = ADC1->SAMPTR2;
+    uint8_t i;
+
+    for (i = 0; i < 4; i++)
+    {
+        uint32_t guard = 100000;
+        ADC_RegularChannelConfig(ADC1, ch[i], 1, ADC_SampleTime_CyclesMode7);
+        Delay_Us(50);
+        ADC_ClearFlag(ADC1, ADC_FLAG_EOC);
+        ADC_SoftwareStartConvCmd(ADC1, ENABLE);
+        while (ADC_GetFlagStatus(ADC1, ADC_FLAG_EOC) == RESET && --guard) { }
+        adc_selftest[i] = (uint16_t)ADC1->RDATAR;
+        ADC_ClearFlag(ADC1, ADC_FLAG_EOC);
+    }
+    /* back to the regular group and the sample times of the control loop */
+    ADC1->SAMPTR2 = samptr;
+    ADC_RegularChannelConfig(ADC1, BOARD_SHUNT_ADC_CH, 1, ADC_SHUNT_SAMPLE);
+}
+
+/* ADC trigger self-test at init: do the two hardware triggers fire at the
+ * TIM2 compare match, or at the TIM2 reset? TIM1 is not running yet, so
+ * TIM2 counts freely (one wrap every 65536 ticks). Both compare values are
+ * moved far from 0 and far from each other, then TIM2 CNT is read when each
+ * end-of-conversion flag rises:
+ *   [0] regular group  (sample B): expected TRIG_TEST_B_TICKS + ~50
+ *   [1] injected group (sample A): expected TRIG_TEST_A_TICKS + ~320
+ * A small value (a few hundred) means the trigger fires at the reset: the
+ * shunt would be sampled in the zero vector and the current loop would be
+ * blind. 0xFFFF means no conversion at all. Returns 0 when both are in
+ * their window.
+ * EOC rises at the end of a regular AND of an injected sequence (RM 9.3.1),
+ * so the two triggers are kept 20000 ticks apart: an EOC in the B window can
+ * only be the regular group. The settle time covers the longest sequence
+ * that may already be under way when the test starts (three conversions at
+ * the longest sample time, 1512 ticks): the first version waited 1000 ticks
+ * and timed the end of such a sequence instead of the trigger. */
+#define TRIG_TEST_B_TICKS      20000U
+#define TRIG_TEST_A_TICKS      40000U
+#define TRIG_TEST_TOL_TICKS    600U     /* conversion time + polling latency */
+#define TRIG_TEST_SETTLE_TICKS 8000U    /* longer than any conversion already under way */
+#define TRIG_TEST_FLAGS        (ADC_EOC | ADC_JEOC | ADC_JSTRT | ADC_STRT)
+volatile uint16_t foc_trig_selftest[2];
+
+static uint16_t trig_wait_flag(uint32_t flag)
+{
+    uint32_t guard = 200000;            /* several TIM2 wraps */
+
+    while ((ADC1->STATR & flag) == 0U)
+    {
+        if (--guard == 0U) return 0xFFFF;
+    }
+    return (uint16_t)TIM2->CNT;
+}
+
+static uint8_t adc_trigger_selftest(void)
+{
+    uint32_t guard = 200000;
+    uint16_t tb, ta;
+
+    TIM2->CH1CVR = TRIG_TEST_B_TICKS;
+    TIM2->CH3CVR = TRIG_TEST_A_TICKS;
+    TIM2->SWEVGR = TIM_UG;              /* CNT = 0, compare values latched */
+    /* let a conversion started before the update finish, then drop its flags */
+    while ((uint16_t)TIM2->CNT < TRIG_TEST_SETTLE_TICKS && --guard) { }
+    ADC1->STATR = ~(uint32_t)TRIG_TEST_FLAGS;
+
+    tb = trig_wait_flag(ADC_EOC);
+    ADC1->STATR = ~(uint32_t)TRIG_TEST_FLAGS;
+    ta = trig_wait_flag(ADC_JEOC);
+    foc_trig_selftest[0] = tb;
+    foc_trig_selftest[1] = ta;
+
+    /* back to the triggers of the control loop */
+    TIM2->CH1CVR = TRIG_B_DEFAULT;
+    TIM2->CH3CVR = TRIG_A_DEFAULT;
+    TIM2->SWEVGR = TIM_UG;
+    ADC1->STATR = ~(uint32_t)TRIG_TEST_FLAGS;
+
+    if (tb < TRIG_TEST_B_TICKS || tb > TRIG_TEST_B_TICKS + TRIG_TEST_TOL_TICKS) return 1;
+    if (ta < TRIG_TEST_A_TICKS || ta > TRIG_TEST_A_TICKS + TRIG_TEST_TOL_TICKS) return 1;
+    return 0;
+}
+
+/* ---------------------------------------------------------------- API */
+uint8_t foc_init(void)
+{
+    uint16_t wait_ms;
+
+    m.state        = FOC_STOPPED;
+    m.fault        = FOC_FAULT_NONE;
+    m.i_limit_pm   = 1000;
+    m.i_offset_lsb = BOARD_I_ZERO_EXPECTED;
+    m.iq_cap_ma    = I_MAX_MA;
+    m.desc[0].bridge = 0;
+    m.desc[1].bridge = 0;
+
+    gpio_init();
+    pga_init();
+    tim1_init();
+    tim2_init();
+    adc_init();
+    adc_selftest_run();
+    if (adc_trigger_selftest())
+    {
+        outputs_disable();
+        return 1;                          /* shunt samples would land outside their vectors */
+    }
+    TIM_Cmd(TIM1, ENABLE);                 /* control loop starts here */
+
+    /* Zero-current calibration of the PGA output: 256 samples with the
+     * bridge off. The loop is already running at this point. */
+    Delay_Ms(20);
+    m.cal_sum   = 0;
+    m.cal_count = CAL_TICKS;
+    for (wait_ms = 0; wait_ms < 200 && m.cal_count; wait_ms++)
+    {
+        Delay_Ms(1);                       /* normally done in about 7 ms */
+    }
+    if (m.cal_count || !m.loop_alive)
+    {
+        outputs_disable();
+        return 1;                          /* control loop is not running */
+    }
+    m.vbus_filt_x16 = (((uint32_t)m.vbus_raw * VBUS_MV_Q10) >> 10) << VBUS_FILTER_SHIFT;
+    foc_slow_update();
+    return 0;
+}
+
+void foc_slow_update(void)
+{
+    uint32_t vbus = m.vbus_mv;
+
+    if (vbus < 3000U) vbus = 3000U;        /* keeps the scaling finite with no pack */
+    m.k_tick_per_mv_q16 = (int32_t)(((uint32_t)PWM_PERIOD_TICKS << 16) / vbus);
+    m.k_mv_per_tick_q12 = (int32_t)((vbus << 12) / PWM_PERIOD_TICKS);
+}
+
+void foc_start(void)
+{
+    __disable_irq();
+    if (m.state == FOC_STOPPED && m.k_tick_per_mv_q16 != 0 && m.vbus_mv >= VBUS_MIN_STARTUP_MV)
+    {
+        m.state       = FOC_PRECHARGE;
+        m.state_ticks = 0;
+        m.oc_count    = 0;
+        m.miss_run    = 0;
+        m.sag_count   = 0;
+        m.ovr_win     = 0;
+    }
+    __enable_irq();
+}
+
+void foc_stop(void)
+{
+    __disable_irq();
+    if (m.state != FOC_FAULT)
+    {
+        go_stopped();
+    }
+    __enable_irq();
+}
+
+void foc_set_throttle(uint16_t permille)
+{
+    uint32_t lim;
+
+    if (permille > 1000U) permille = 1000U;
+    m.throttle = permille;
+    lim = ((uint32_t)I_MAX_MA * m.i_limit_pm) / 1000U;
+    m.iq_target_ma = (int32_t)(((uint32_t)permille * lim) / 1000U);
+}
+
+void foc_set_direction(uint8_t reverse)
+{
+    if (m.state == FOC_STOPPED)
+    {
+        m.reverse = reverse ? 1U : 0U;
+    }
+}
+
+void foc_set_current_limit(uint16_t permille)
+{
+    if (permille > 1000U) permille = 1000U;
+    m.i_limit_pm = permille;
+    foc_set_throttle(m.throttle);
+}
+
+void foc_raise_fault(foc_fault_t fault)
+{
+    __disable_irq();
+    enter_fault(fault);
+    __enable_irq();
+}
+
+void foc_clear_fault(void)
+{
+    __disable_irq();
+    if (m.state == FOC_FAULT)
+    {
+        m.fault = FOC_FAULT_NONE;
+        go_stopped();
+    }
+    __enable_irq();
+}
+
+void foc_beep(uint16_t freq_hz, uint16_t ms)
+{
+#if BEEP_ENABLE
+    if (freq_hz < 100U) freq_hz = 100U;
+    __disable_irq();
+    if (m.state == FOC_STOPPED && m.k_tick_per_mv_q16 != 0 && m.vbus_mv >= VBUS_MIN_STARTUP_MV)
+    {
+        m.beep_half = (uint16_t)(CTRL_TICK_HZ / (2U * freq_hz));
+        m.beep_cnt  = 0;
+        m.beep_pol  = 0;
+        m.beep_left = MS_TO_TICKS(ms);
+        reset_regulators();
+        m.state_ticks = 0;
+        /* beep goes through the precharge too: bootstraps must be charged */
+        m.state = FOC_PRECHARGE;
+    }
+    __enable_irq();
+#else
+    (void)freq_hz; (void)ms;
+#endif
+}
+
+uint8_t foc_beep_busy(void)
+{
+    return (m.state == FOC_BEEP || (m.state == FOC_PRECHARGE && m.beep_left != 0U)) ? 1U : 0U;
+}
+
+foc_state_t foc_state(void)          { return m.state; }
+foc_fault_t foc_fault(void)          { return m.fault; }
+uint32_t    foc_fault_time_ms(void)  { return m.fault_ms; }
+uint32_t    foc_millis(void)         { return m.ms; }
+uint16_t    foc_throttle(void)       { return m.throttle; }
+uint16_t    foc_vbus_mv(void)        { return m.vbus_mv; }
+uint16_t    foc_ntc_raw(void)        { return m.ntc_raw; }
+int32_t     foc_iq_ma(void)          { return m.iq_filt_x16 >> I_FILTER_SHIFT; }
+int32_t     foc_id_ma(void)          { return m.id_filt_x16 >> I_FILTER_SHIFT; }
+
+int32_t foc_erpm(void)
+{
+    int32_t w = m.omega_q16;
+    return w / (int32_t)WQ16_PER_ERPM;
+}
+
+void foc_get_diag(foc_diag_t *d)
+{
+    d->isr_max_ticks  = m.isr_max;
+    d->overrun        = m.overrun;
+    d->sample_miss    = m.sample_miss;
+    d->sample_invalid = m.sample_invalid;
+    d->phase_err      = m.phase_err;
+    d->flux_err_q14   = m.flux_err_q14;
+    d->i_a_ma         = m.i_a_ma;
+    d->i_b_ma         = m.i_b_ma;
+    d->i_offset_lsb   = m.i_offset_lsb;
+    d->fault_state    = m.fault_state;
+    d->fault_i_ma     = m.fault_i_ma;
+    d->omega_q16      = m.omega_q16;
+}

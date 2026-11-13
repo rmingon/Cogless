@@ -1,0 +1,79 @@
+# Cogless ESC firmware, FOC
+
+Sensorless field-oriented control for the Cogless ESC (CH32M007G8R6: RISC-V RV32EmC core at 48 MHz, integrated 3-phase gate driver, one shunt, one PGA, one ADC). This is the FOC counterpart of the six-step firmware in `../firmware_DShot/`; both share the board definition (`User/board.h`) and the bring-up findings listed there.
+
+## Architecture
+
+| File | Role |
+|---|---|
+| `User/board.h` | pin map, divider and shunt scaling (copied from the six-step firmware, keep in sync) |
+| `User/motor_params.h` | R, L, KV, pole pairs of the motor; the flux linkage is derived from KV |
+| `User/foc_config.h` | PWM, sampling windows, loop gains, start-up, limits, test switches |
+| `User/foc.c` | the control loop (TIM1 update interrupt) and the command/status API |
+| `User/foc_math.c` | 1024-entry sine table, integer square root |
+| `User/rc_input.c` | servo PWM throttle on PA1, EXTI + TIM3 time base |
+| `User/telemetry.c` | SDI text output that gives up when no debugger listens |
+| `User/main.c` | 1 ms loop: arming, derating, LED, telemetry, watchdog |
+
+### One PWM period
+
+TIM1 is centre-aligned (mode 2) at 20 kHz, with the repetition counter set so that one update event per period occurs at the bottom of the count. TIM1 TRGO resets TIM2 at that instant, so TIM2 counts the time since the bottom.
+
+```
+bottom          c_lo        c_mid        c_hi      top
+  |--- V7 -------|--- Vb -----|--- Va -----|-- V0 --|-- mirror --|
+  UEV, ISR       ^ +1 us: B   ^ +1 us: A, Vbus, NTC
+                 (TIM2 CC1)   (TIM2 CC3)
+```
+
+TIM2's compare outputs are enabled (the compare event only reaches the ADC trigger with `CCxE = 1`) but no TIM2 pin is in alternate-function mode, so nothing leaves the chip. They run in PWM mode 2: the ADC starts on a rising edge only, and in mode 2 that edge is the compare match (in mode 1 it would be the TIM2 reset, in the zero vector). `foc_init()` checks the trigger instant at every boot (`foc_trig_selftest[]`) and refuses to arm if it is wrong. TIM1 CH4 is left alone: with remap 4 it sits on PD1, the SWIO debug pin.
+
+- **Sample B** (TIM2 CC1 -> ADC regular group) falls in the vector where two high sides conduct: the shunt carries `-i` of the phase with the shortest pulse.
+- **Sample A** (TIM2 CC3 -> ADC injected group, then Vbus and NTC) falls in the vector where one high side conducts: the shunt carries `+i` of the phase with the longest pulse. The third current is the negated sum.
+- When the modulation makes a window shorter than `SHUNT_MIN_WINDOW_TICKS` (2 us), a measurement pattern is added to the compare values: the outer phases are pushed apart on one period and pulled back by the same amount on the next, so every phase keeps its exact average voltage over two periods while both windows stay measurable. The second period reuses the nominal compare values of the first (the voltage is updated every other period while a pattern runs), otherwise the drift between the two shrinks its windows. At low modulation this is audible (a tone at half the PWM frequency) and costs current ripple in low-inductance motors. The naive "pay back next period" variant loses the DC voltage when the three phases are nearly equal; it was removed after it made the controller blind below ~1 V.
+- The interrupt at the bottom reads the samples of the previous period, runs the loop and writes the preloaded compare registers for the next one. The phase order and the applied voltage of each period travel in a two-entry ring so the observer always sees matching voltage and current.
+
+### Control loop (no division, no floating point)
+
+1. Clarke, then an Ortega-style **flux observer**: `psi += (v - R i) dt + gain (psi - L i)(1 - |psi - L i|^2)`, flux in Q14 per unit of the rotor flux.
+2. A **quadrature PLL** on `psi - L i` gives the electrical angle and speed; no `atan2`.
+3. Park with the estimated angle (advanced by the known loop delay), **PI regulators** on d and q tuned from R and L (`CC_BW_HZ`).
+4. Inverse Park, **min/max injection** (equivalent to SVM), compare values and sampling triggers.
+
+### Start-up
+
+`PRECHARGE` (low sides on, pulse shorter than the dead time) -> `ALIGN` (current vector held still, `START_I_MA`) -> `RAMP` (vector accelerated at `START_ACCEL_ERPM_PER_S`, observer running alongside) -> `RUN` once the observer speed agrees with the forced one for `START_HANDOFF_MS`. A throttle back at zero during `ALIGN` or `RAMP` aborts the start (coast). Throttle maps to a q-current reference with a slew; a governor folds it back above `ERPM_MAX` or `I_FOLD_MA`.
+
+### Protections
+
+CMP2 -> TIM1 break stays enabled (about 66 A). Software: shunt sample above `I_SW_FAULT_MA`, bus sag, cell voltage, NTC derating and cut-off, lost control ticks, missing ADC samples, observer radius error (desync), speed collapse (stall). Faults blink the LED (code = number of short blinks) and clear after the throttle is held low.
+
+## Speed ceiling
+
+The loop needs about ten samples per electrical period: 20 kHz PWM gives ~2 kHz electrical, i.e. `ERPM_MAX` 120 000 (about 17 000 rpm on a 7-pole-pair motor). The six-step firmware goes further; this one trades top speed for smooth, quiet low-speed torque.
+
+## Bring-up checklist
+
+Use a current-limited supply, no propeller, and read the bench values before trusting the software limits (see the root README about the burned 1503).
+
+1. **Current path**: `foc_diag.i_offset_lsb` must sit near 2048. Then build with `FOC_PROBE_ALIGN_MV` non-zero (and `TEST_AUTORUN 1` or a throttle source): `ALIGN` ramps a d-axis voltage from 0 up to that ceiling, PI bypassed, and stays there until the throttle returns to 0. The ramp also holds once the measured current reaches `FOC_PROBE_I_MAX_MA`. The rotor is locked and whines at 10 kHz (measurement pattern): this build never spins. Read `m.id_filt_x16 / 16`: it must be positive (negative means `SHUNT_SIGN -1`) and settle near `FOC_PROBE_I_MAX_MA`. The supply ammeter does not show the phase current but input power / bus voltage: expect a few tens of mA above the idle current for several amps in the phases. A supply current that rises by more than ~0.3 A or reaches its limit while the firmware reads a few amps means the measurement is wrong. `m.probe_ia_avg` / `probe_ib_avg` are raw shunt averages, biased by the pattern (A near 0 and B negative by 1 to 3 A is normal on an 8 uH motor). Supply limited to ~3 A, never a battery: the software current checks rely on the very measurement being validated. Without this check the current loop can run away into the hardware break (seen 2026-10-02: 552 mA measured, CMP2 trip).
+2. **Sampling**: `foc_diag.sample_miss` and `phase_err` must stay at 0 while running; `isr_max_ticks` must stay well below `2 * PWM_PERIOD_TICKS` (2400). Set `TIM2_SKEW_TICKS` from a scope if the B sample is off.
+3. **Observer**: in `RUN`, `foc_diag.flux_err_q14` should hover near 0 and `foc_trace[]` (debugger) shows `theta_hat` against `theta_used`, `id`, `iq`.
+4. **Motor parameters**: wrong R or L mostly shift the low-speed hand-off; adjust `START_HANDOFF_ERPM` upwards if the hand-off is rough.
+
+## Building outside MounRiver
+
+```
+GCC="/Applications/MounRiver Studio 2.app/Contents/Resources/app/resources/darwin/components/WCH/Toolchain/RISC-V Embedded GCC12/bin/riscv-wch-elf-gcc"
+CF="-march=rv32ec_zmmul -mabi=ilp32e -msmall-data-limit=8 -mno-save-restore -Os -fsigned-char -ffunction-sections -fdata-sections -fno-common -IStartup -IDebug -ICore -IUser -IPeripheral/inc"
+mkdir -p build
+for f in User/*.c Debug/*.c Core/*.c Peripheral/src/*.c; do "$GCC" $CF -c $f -o build/$(basename ${f%.c}).o; done
+"$GCC" $CF -x assembler-with-cpp -c Startup/startup_ch32v00X.S -o build/startup.o
+"$GCC" $CF -T Ld/Link.ld -nostartfiles -Xlinker --gc-sections -Xlinker -Map=build/fw.map --specs=nano.specs --specs=nosys.specs build/*.o -o build/fw.elf
+```
+
+`-msave-restore` must stay off (the MounRiver project has it disabled): the interrupt code runs from RAM and must not call prologue helpers in flash.
+
+## License
+
+The firmware files written for Cogless (`User/` files with the Cogless SPDX header) are dual-licensed: [GPL-3.0-only](../LICENSE-FIRMWARE) or a commercial licence ([LICENSE-COMMERCIAL.md](../LICENSE-COMMERCIAL.md)). The WCH SDK files keep WCH's own terms. See the [root README](../README.md#license).
