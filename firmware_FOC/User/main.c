@@ -194,10 +194,14 @@ int main(void)
     {
         /* Control loop never ran, or the shunt samples would land at the
          * wrong instant: blink fast forever, never arm. */
-        tel_puts("\r\nFATAL: control loop or ADC trigger self-test failed, trig B=");
+        tel_puts("\r\nFATAL: control loop, ADC trigger or shunt zero self-test failed, trig B=");
         tel_put_uint(foc_trig_selftest[0]);
         tel_puts(" A=");
         tel_put_uint(foc_trig_selftest[1]);
+        tel_puts(" zero B=");
+        tel_put_uint(foc_zero_selftest[0]);
+        tel_puts(" A=");
+        tel_put_uint(foc_zero_selftest[1]);
         tel_puts("\r\n");
         while (1)
         {

@@ -121,12 +121,22 @@
 #define START_I_MA               4000
 #define START_I_RAMP_MS          100U      /* 0 -> START_I_MA */
 #define START_ALIGN_MS           300U
-#define START_ACCEL_ERPM_PER_S   4000U
+/* Forced acceleration. The rotor on the forced field is a spring with no
+ * damper (about 35 to 55 Hz electrical with 4 A on a bare 2205 rotor, my
+ * estimate): a slow ramp dwells on that resonance and on its 2x and 6x
+ * crossings, and the rotor drops out before 2000 eRPM about one start in
+ * two (seen 2026-11-13 at 4000 eRPM/s). 20 000 eRPM/s crosses them five
+ * times faster and still asks under 1 mN.m of a bare rotor; with a large
+ * propeller this may have to come down. */
+#define START_ACCEL_ERPM_PER_S   20000U
+/* the forced speed stops rising here and holds until the hand-off or the
+ * time-out */
+#define START_OL_MAX_ERPM        12000U
 #define START_ACCEL_WQ16_PER_TICK ((int32_t)((double)START_ACCEL_ERPM_PER_S * WQ16_PER_ERPM / CTRL_TICK_HZ + 0.5))
 #define START_HANDOFF_ERPM       5000U
 #define START_HANDOFF_TOL_SHIFT  2U        /* |w_obs - w_ol| < w_ol / 4 */
 #define START_HANDOFF_MS         100U
-#define START_TIMEOUT_MS         4000U     /* RAMP longer than this: STALL */
+#define START_TIMEOUT_MS         2000U     /* RAMP longer than this: STALL */
 
 /* ------------------------------------------------------------- closed loop */
 #define I_MAX_MA                 20000     /* q current at full throttle */
@@ -139,6 +149,11 @@
 #define STALL_MS                 300U
 #define STOP_THROTTLE_MS         300U      /* zero throttle this long: outputs off (coast) */
 #define GOV_STEP_MA              20        /* fold-back slope, mA per tick */
+/* speed ceiling: q current it may apply against the rotation, and how far
+ * the bus may rise above its value at the start before it stops braking */
+#define GOV_BRAKE_MA             2000
+#define GOV_BRAKE_DV_MV          500U
+#define OVERSPEED_MS             50U       /* this long 50 % above the ceiling: fault, coast */
 
 /* ------------------------------------------------------------ protection */
 /* PGA -> CMP2 -> TIM1 break. Keep it at 1: its trips are real current. */
@@ -149,7 +164,10 @@
 #define I_FILTER_SHIFT           4U
 #define VBUS_FILTER_SHIFT        4U
 #define VBUS_MIN_STARTUP_MV      6000      /* below this: no pack, no arming */
-#define VBUS_SAG_FAULT_MV        6000
+/* bench build: a current-limited supply that folds back is caught here,
+ * bridge off and snapshot kept, before the MCU supply and the debug link
+ * go down with it */
+#define VBUS_SAG_FAULT_MV        (TEST_AUTORUN ? 8500 : 6000)
 #define VBUS_SAG_SAMPLES         4U
 #define CELL_MV_WARN             3300      /* per cell: fold back */
 #define CELL_MV_CUTOFF           3000      /* per cell: stop */
@@ -168,7 +186,7 @@
 #define BEEP_I_MA                1500      /* square current on the d axis */
 
 /* ------------------------------------------------------------ diagnostics */
-#define FOC_TRACE_LEN            64        /* entries, 0 disables */
+#define FOC_TRACE_LEN            16        /* entries, 0 disables (RAM is short: the interrupt code lives there too) */
 #define FOC_TRACE_DIV_SHIFT      3U        /* one entry every 8 ticks */
 
 /* --------------------------------------------------------------- tests
@@ -213,8 +231,11 @@
 /* speed ceiling of the autorun build: an unloaded motor reaches the voltage
  * limit at any positive q current, the first spins stay slow instead */
 #define TEST_AUTORUN_ERPM_MAX    30000U
+/* shunt sample above this in the autorun build: SW over-current fault. The
+ * bench runs at 3 to 4 A, a sample at 12 A is already a loss of control */
+#define TEST_AUTORUN_I_TRIP_MA   12000
 #define TEST_AUTORUN_ON_MS       10000U
-#define TEST_AUTORUN_OFF_MS      3000U
+#define TEST_AUTORUN_OFF_MS      15000U    /* an unloaded rotor needs more than 8 s to coast to a stop */
 
 /* ------------------------------------------------------------ sanity */
 #if (2U * SHUNT_MIN_WINDOW_TICKS + SHUNT_TRIG_DELAY_TICKS) > PWM_CCR_MAX / 2U

@@ -17,6 +17,12 @@
 #define MOTOR_KV_RPM_V           2300U
 #define MOTOR_R_MOHM             15U      /* phase resistance = phase-to-phase / 2 */
 #define MOTOR_L_UH               8U       /* phase inductance = phase-to-phase / 2 */
+/* Flux linkage read on the board, 2026-11-13: |v| / w with the current near
+ * zero at about 30 000 eRPM gave 392 to 413 uWb on three runs (1.25 V of
+ * commanded voltage for 3180 rad/s), against 342 uWb from the 2300 KV
+ * label. With the label value the observer flux sat 25 % too high and the
+ * DESYNC check tripped. Comment this line out to fall back on the KV. */
+#define MOTOR_FLUX_NWB_MEASURED  400000ULL
 
 /* Permanent-magnet flux linkage in nWb (1e-9 V.s per electrical rad/s),
  * peak phase value. From KV: lambda = 60 / (2 pi sqrt(3) KV pp).

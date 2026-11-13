@@ -49,6 +49,19 @@ enum { PH_U = 0, PH_V = 1, PH_W = 2 };
 #define W_MAX                  ERPM_TO_WQ16(ERPM_MAX)
 #endif
 #define W_MIN_RUN              ERPM_TO_WQ16(ERPM_MIN_RUN)
+#define W_OL_MAX               ERPM_TO_WQ16(START_OL_MAX_ERPM)
+#define ALIGN_SWEEP_TICKS      (MS_TO_TICKS(START_ALIGN_MS) / 3U)
+#define ALIGN_SWEEP_STEP_Q16   (0x40000000UL / ALIGN_SWEEP_TICKS)
+/* one foc_ramplog row every 2000 eRPM of forced speed */
+#define RL_TICKS               ((uint16_t)((2000UL * CTRL_TICK_HZ) / START_ACCEL_ERPM_PER_S))
+/* speed ceiling: q current per unit of (W_MAX - speed) >> 10, Q8; full
+ * current a quarter of the range below the ceiling */
+#define GOV_W_K_Q8             ((int32_t)(((int64_t)I_MAX_MA * 256) / (((int32_t)W_MAX >> 2) >> 10)))
+#if TEST_AUTORUN
+#define I_TRIP_MA              TEST_AUTORUN_I_TRIP_MA
+#else
+#define I_TRIP_MA              I_SW_FAULT_MA
+#endif
 #define START_I_STEP_MA        ((((int32_t)START_I_MA * 1000L) / ((long)START_I_RAMP_MS * (long)CTRL_TICK_HZ)) + 1)
 #define CAL_TICKS              128U                               /* 2 samples per tick -> 256 samples */
 #define CAL_SHIFT              8U
@@ -92,6 +105,7 @@ typedef struct
 
     /* measurements */
     int32_t  i_offset_lsb;
+    uint32_t cal_sum_a;                    /* sample A alone, for the zero self-test */
     uint32_t cal_sum;
     volatile uint16_t cal_count;
     int32_t  i_ph[3];                      /* phase currents, mA              */
@@ -151,6 +165,44 @@ typedef struct
     int32_t  probe_vd_q8;                          /* ramped probe voltage */
 #endif
     int32_t  fault_vd_mv;      /* d voltage when the last fault was raised */
+    /* kept after foc_clear_fault(): which fault came last, how many since
+     * boot, the speed and q values it found */
+    uint8_t  fault_last;
+    uint16_t fault_n;
+    int32_t  fault_omega_q16, fault_vq_mv, fault_iq_ma;
+    /* last RUN tick with throttle applied: read these after the stop, do
+     * not halt the core while the motor turns (the PWM would freeze) */
+    int32_t  run_omega_q16, run_vd_mv, run_vq_mv, run_id_ma, run_iq_ma, run_iq_ref_ma;
+    int32_t  vd_filt_x64, vq_filt_x64;     /* RAMP only, for foc_ramplog */
+    int32_t  off_x256;                     /* shunt zero, tracked while the bridge is off */
+    uint16_t off_ticks;                    /* periods since the bridge went off */
+    uint16_t ovs_ticks;                    /* periods above the overspeed limit */
+    uint16_t vbus_start_mv;                /* bus voltage when this run started */
+    uint16_t rl_cnt;
+    uint8_t  rl_row;
+    /* same log as plain fields, readable in a watch of m without unfolding:
+     * q voltage (mV) and observer speed (omega_q16 >> 12, x 1.1445 = eRPM)
+     * at 2000, 4000, 6000 and 8000 eRPM of forced speed. A rotor that follows shows about 84, 168,
+     * 251 and 335 mV with a 400 uWb motor. */
+    int16_t  rl_vq_2k, rl_vq_4k, rl_vq_6k, rl_vq_8k;
+    int16_t  rl_w_2k, rl_w_4k, rl_w_6k, rl_w_8k;
+    /* mean phase currents (mA) and d voltage (mV) over the last 51 ms of
+     * ALIGN: about +I, -I/2, -I/2 when the three phases conduct */
+    int32_t  al_sum[3];
+    int16_t  al_iu, al_iv, al_iw, al_vd;
+    /* extremes of the q voltage while the vector is held still in ALIGN
+     * (mV). A rotor at rest leaves them within a few tens of mV; a rotor
+     * still turning sweeps its back-EMF through them (about 40 mV per
+     * 1000 eRPM with a 400 uWb motor). */
+    int16_t  al_vq_min, al_vq_max;
+    uint32_t al_sweep_q16;                 /* angle still to give back in the ALIGN sweep */
+    /* this RUN: ticks since the hand-off, highest observer speed, and the
+     * picture at the last time the flux error left its band (dsy_n times) */
+    uint32_t run_ticks;
+    int32_t  run_omega_max_q16;
+    uint16_t dsy_n;
+    uint32_t dsy_run_ticks;
+    int32_t  dsy_omega_q16, dsy_vd_mv, dsy_vq_mv, dsy_id_ma, dsy_iq_ma, dsy_iq_ref_ma;
     int32_t  fault_id_ma;      /* filtered d current at the last fault */
     uint16_t fault_vbus_mv;
     uint16_t isr_max;
@@ -177,6 +229,36 @@ static foc_t m;
  * [1] battery divider, [2] NTC, [3] PGA output (~2048 at zero current).
  * Three equal values mean the channel selection is not effective. */
 volatile uint16_t adc_selftest[4];
+/* Shunt zero at boot, bridge off: [0] sample B (regular group), [1] sample A
+ * (injected group), raw LSB. Both read the same idle amplifier: they must
+ * agree and sit near mid-scale. A difference means current in the shunt, or
+ * a disturbed amplifier, with the bridge off: the board must not be driven. */
+#define ZERO_TEST_DIFF_LSB   40      /* 1.6 A */
+#define START_ZERO_DIFF_MA   1500
+#define ZERO_TEST_RANGE_LSB  150     /* around BOARD_I_ZERO_EXPECTED */
+volatile uint16_t foc_zero_selftest[2];
+
+/* History of the last FOC_HIST_LEN driven periods, one row per period. It
+ * stops when the bridge goes off, so after a fault it shows the lead-up.
+ * Row: [0] shunt sample A, mA  [1] shunt sample B, mA
+ *      [2] flags: bits 0-1 phase of A, bits 2-3 phase of B, 0x10 windows
+ *          valid, 0x20 both conversions done, 0x40 odd period
+ *      [3] id  [4] iq (mA, as computed one period earlier)
+ *      [5] vd  [6] vq (mV, commanded one period earlier)   [7] tick
+ * The newest row is (foc_hist_n - 1) % FOC_HIST_LEN.
+ * gdb: x/256hd foc_hist prints one period per line. */
+/* Log of the forced acceleration, one row every 2000 eRPM of forced speed
+ * (0.1 s at 20 000 eRPM/s; same pace once the forced speed holds), cleared
+ * at each start:
+ *   [0] forced speed   [1] observer speed  (x 1.1445 = eRPM at 20 kHz)
+ *   [2] vd  [3] vq (mV, averaged over about 3 ms)   [4] id  [5] iq (mA)
+ * vq follows the forced speed while the rotor follows the field (back-EMF)
+ * and stays near zero when it does not. */
+#define FOC_RAMPLOG_LEN 8U
+volatile int16_t foc_ramplog[FOC_RAMPLOG_LEN][6];
+#define FOC_HIST_LEN 32U
+volatile int16_t  foc_hist[FOC_HIST_LEN][8];
+volatile uint16_t foc_hist_n;
 
 #if FOC_TRACE_LEN > 0
 typedef struct
@@ -250,6 +332,11 @@ RAMFUNC static void enter_fault(foc_fault_t f)
         m.fault_vd_mv   = m.vd;
         m.fault_id_ma   = m.id_filt_x16 >> I_FILTER_SHIFT;
         m.fault_vbus_mv = m.vbus_mv;
+        m.fault_last    = (uint8_t)f;
+        m.fault_n++;
+        m.fault_omega_q16 = m.omega_q16;
+        m.fault_vq_mv   = m.vq;
+        m.fault_iq_ma   = m.iq_filt_x16 >> I_FILTER_SHIFT;
     }
     m.state    = FOC_FAULT;
     m.fault    = f;
@@ -488,6 +575,7 @@ RAMFUNC static void control(uint16_t raw_a, uint16_t raw_b, uint8_t both_ok)
     sample_desc_t *d = &m.desc[m.tick & 1U];
     uint8_t  bridge_on;
     uint16_t theta = 0;
+    int32_t  adv_i = 0;      /* angle travelled between the shunt samples and the period being computed */
     int32_t  vlim, vbus;
 
     /* ---- measurements of the period that just ended ---- */
@@ -498,6 +586,20 @@ RAMFUNC static void control(uint16_t raw_a, uint16_t raw_b, uint8_t both_ok)
     m.cur_ok = 0;
     if (d->bridge)
     {
+        m.off_ticks = 0;
+        {
+            volatile int16_t *h = foc_hist[foc_hist_n % FOC_HIST_LEN];
+            h[0] = (int16_t)foc_clamp(raw_to_ma(raw_a), -32767, 32767);
+            h[1] = (int16_t)foc_clamp(raw_to_ma(raw_b), -32767, 32767);
+            h[2] = (int16_t)(d->ph_max | (d->ph_min << 2) | (d->valid ? 0x10 : 0)
+                             | (both_ok ? 0x20 : 0) | ((m.tick & 1U) ? 0x40 : 0));
+            h[3] = (int16_t)foc_clamp(m.id, -32767, 32767);
+            h[4] = (int16_t)foc_clamp(m.iq, -32767, 32767);
+            h[5] = (int16_t)foc_clamp(m.vd, -32767, 32767);
+            h[6] = (int16_t)foc_clamp(m.vq, -32767, 32767);
+            h[7] = (int16_t)m.tick;
+            foc_hist_n++;
+        }
         if (both_ok && d->valid)
         {
             int32_t ia_ma = raw_to_ma(raw_a);
@@ -512,7 +614,7 @@ RAMFUNC static void control(uint16_t raw_a, uint16_t raw_b, uint8_t both_ok)
             m.miss_run = 0;
             m.cur_ok   = 1;
 
-            if (foc_abs(ia_ma) > I_SW_FAULT_MA || foc_abs(ib_ma) > I_SW_FAULT_MA)
+            if (foc_abs(ia_ma) > I_TRIP_MA || foc_abs(ib_ma) > I_TRIP_MA)
             {
                 if (++m.oc_count >= I_SW_FAULT_SAMPLES)
                 {
@@ -551,10 +653,37 @@ RAMFUNC static void control(uint16_t raw_a, uint16_t raw_b, uint8_t both_ok)
         if (m.cal_count)
         {
             m.cal_sum += raw_a + raw_b;
+            m.cal_sum_a += raw_a;
             m.cal_count--;
             if (m.cal_count == 0)
             {
                 m.i_offset_lsb = (int32_t)(m.cal_sum >> CAL_SHIFT);
+                m.off_x256     = m.i_offset_lsb << 8;
+                m.off_ticks    = 0;
+            }
+        }
+        else if (m.state == FOC_STOPPED || m.state == FOC_FAULT)
+        {
+            /* The zero of the PGA moves with temperature (seen 2026-11-13:
+             * 0.5 A between the boot calibration and the end of a run). With
+             * the bridge off the shunt carries nothing, so the zero is
+             * followed here, 100 ms after the last driven period, and each
+             * start uses a fresh value. */
+            if (m.off_ticks < MS_TO_TICKS(100U))
+            {
+                m.off_ticks++;
+            }
+            else
+            {
+                int32_t z = (int32_t)((raw_a + raw_b) >> 1);
+                /* only when both samples agree: with the bridge off they
+                 * read the same idle amplifier */
+                if (foc_abs(z - BOARD_I_ZERO_EXPECTED) < ZERO_TEST_RANGE_LSB
+                    && foc_abs((int32_t)raw_a - (int32_t)raw_b) < ZERO_TEST_DIFF_LSB)
+                {
+                    m.off_x256    += z - (m.off_x256 >> 8);
+                    m.i_offset_lsb = m.off_x256 >> 8;
+                }
             }
         }
     }
@@ -598,6 +727,9 @@ RAMFUNC static void control(uint16_t raw_a, uint16_t raw_b, uint8_t both_ok)
             m.omega_ol_q16  = 0;
             m.handoff_cnt   = 0;
             m.iq_cap_ma     = I_MAX_MA;
+            m.vbus_start_mv = m.vbus_mv;
+            m.ovs_ticks     = 0;
+            m.al_sweep_q16  = 0x40000000UL;
             m.pat[0] = m.pat[1] = m.pat[2] = 0;
             m.id_prev       = 0;
             m.iq_prev       = 0;
@@ -617,6 +749,19 @@ RAMFUNC static void control(uint16_t raw_a, uint16_t raw_b, uint8_t both_ok)
             break;
         }
         theta    = (uint16_t)(m.theta_ol_acc >> 16);
+#if !FOC_PROBE_ALIGN_MV
+        /* A rotor resting half a turn (electrical) away from the alignment
+         * angle feels no torque and may stay there. The vector therefore
+         * starts a quarter turn ahead and comes back to its angle over the
+         * first third of ALIGN: wherever the rotor is, it gets pulled. */
+        if (m.state_ticks < ALIGN_SWEEP_TICKS)
+        {
+            /* counted down, not divided: the core has no divider and the
+             * helper would run from flash inside the interrupt */
+            theta = (uint16_t)(theta + (m.al_sweep_q16 >> 16));
+            m.al_sweep_q16 -= ALIGN_SWEEP_STEP_Q16;
+        }
+#endif
         m.iq_ref = 0;
         if (m.id_ref < START_I_MA) m.id_ref += START_I_STEP_MA;
 #if FOC_PROBE_ALIGN_MV
@@ -636,12 +781,46 @@ RAMFUNC static void control(uint16_t raw_a, uint16_t raw_b, uint8_t both_ok)
         m.state_ticks++;                        /* probe: stay here */
         if (0)
 #else
+        if (m.state_ticks + 1024U == MS_TO_TICKS(START_ALIGN_MS))
+        {
+            m.al_sum[0] = m.al_sum[1] = m.al_sum[2] = 0;
+        }
+        if (m.state_ticks == ALIGN_SWEEP_TICKS)
+        {
+            m.al_vq_min = 32767;
+            m.al_vq_max = -32767;
+        }
+        else if (m.state_ticks > ALIGN_SWEEP_TICKS)
+        {
+            int16_t vqf = (int16_t)(m.vq_filt_x64 >> 6);
+            if (vqf < m.al_vq_min) m.al_vq_min = vqf;
+            if (vqf > m.al_vq_max) m.al_vq_max = vqf;
+        }
+        m.vq_filt_x64 += m.vq - (m.vq_filt_x64 >> 6);
+        m.al_sum[0] += m.i_ph[0];
+        m.al_sum[1] += m.i_ph[1];
+        m.al_sum[2] += m.i_ph[2];
         if (++m.state_ticks >= MS_TO_TICKS(START_ALIGN_MS))
 #endif
         {
             m.state       = FOC_RAMP;
             m.state_ticks = 0;
             m.id_ref      = START_I_MA;
+            m.vd_filt_x64 = 0;
+            m.vq_filt_x64 = 0;
+            m.rl_cnt      = 0;
+            m.rl_row      = 0;
+            m.rl_vq_2k = m.rl_vq_4k = m.rl_vq_6k = m.rl_vq_8k = 0;
+            m.rl_w_2k  = m.rl_w_4k  = m.rl_w_6k  = m.rl_w_8k  = 0;
+            m.al_iu = (int16_t)(m.al_sum[0] >> 10);
+            m.al_iv = (int16_t)(m.al_sum[1] >> 10);
+            m.al_iw = (int16_t)(m.al_sum[2] >> 10);
+            m.al_vd = (int16_t)m.vd;
+            {
+                uint8_t r, c;
+                for (r = 0; r < FOC_RAMPLOG_LEN; r++)
+                    for (c = 0; c < 6U; c++) foc_ramplog[r][c] = 0;
+            }
         }
         break;
 
@@ -655,11 +834,44 @@ RAMFUNC static void control(uint16_t raw_a, uint16_t raw_b, uint8_t both_ok)
             bridge_on = 0;
             break;
         }
-        m.omega_ol_q16 += m.reverse ? -START_ACCEL_WQ16_PER_TICK : START_ACCEL_WQ16_PER_TICK;
+        if (foc_abs(m.omega_ol_q16) < W_OL_MAX)
+        {
+            m.omega_ol_q16 += m.reverse ? -START_ACCEL_WQ16_PER_TICK : START_ACCEL_WQ16_PER_TICK;
+        }
         m.theta_ol_acc += (uint32_t)m.omega_ol_q16;
         theta    = (uint16_t)(m.theta_ol_acc >> 16);
+        adv_i    = ((m.omega_ol_q16 >> 4) * FOC_ANGLE_ADV_Q2) >> 14;
         m.id_ref = START_I_MA;
         m.iq_ref = 0;
+
+        m.vd_filt_x64 += m.vd - (m.vd_filt_x64 >> 6);
+        m.vq_filt_x64 += m.vq - (m.vq_filt_x64 >> 6);
+        if (++m.rl_cnt >= RL_TICKS)             /* no division in the interrupt */
+        {
+            m.rl_cnt = 0;
+            if (m.rl_row < FOC_RAMPLOG_LEN)
+            {
+                volatile int16_t *r = foc_ramplog[m.rl_row];
+                int16_t vqf = (int16_t)(m.vq_filt_x64 >> 6);
+                int16_t wf  = (int16_t)foc_clamp(m.omega_q16 >> 12, -32767, 32767);
+
+                switch (m.rl_row)
+                {
+                case 0:  m.rl_vq_2k = vqf; m.rl_w_2k = wf; break;
+                case 1:  m.rl_vq_4k = vqf; m.rl_w_4k = wf; break;
+                case 2:  m.rl_vq_6k = vqf; m.rl_w_6k = wf; break;
+                case 3:  m.rl_vq_8k = vqf; m.rl_w_8k = wf; break;
+                default: break;
+                }
+                m.rl_row++;
+                r[0] = (int16_t)foc_clamp(m.omega_ol_q16 >> 12, -32767, 32767);
+                r[1] = wf;
+                r[2] = (int16_t)(m.vd_filt_x64 >> 6);
+                r[3] = (int16_t)(m.vq_filt_x64 >> 6);
+                r[4] = (int16_t)(m.id_filt_x16 >> I_FILTER_SHIFT);
+                r[5] = (int16_t)(m.iq_filt_x16 >> I_FILTER_SHIFT);
+            }
+        }
 
         w_ol_abs = foc_abs(m.omega_ol_q16);
         diff     = foc_abs(m.omega_q16 - m.omega_ol_q16);
@@ -673,12 +885,16 @@ RAMFUNC static void control(uint16_t raw_a, uint16_t raw_b, uint8_t both_ok)
                 m.stall_ticks   = 0;
                 m.desync_ticks  = 0;
                 m.stop_ticks    = 0;
+                m.run_ticks     = 0;
+                m.run_omega_max_q16 = 0;
+                m.dsy_n         = 0;
                 m.id_ref        = 0;
                 m.iq_ref        = m.reverse ? -START_I_MA : START_I_MA;
                 /* the voltage was on the forced d axis, close to the real q axis */
                 m.pi_q.integ_q16 = m.reverse ? -m.pi_d.integ_q16 : m.pi_d.integ_q16;
                 m.pi_d.integ_q16 = 0;
                 theta = m.theta_hat;
+                adv_i = 0;
             }
         }
         else
@@ -696,20 +912,19 @@ RAMFUNC static void control(uint16_t raw_a, uint16_t raw_b, uint8_t both_ok)
     case FOC_RUN:
     {
         int32_t spd = foc_abs(m.omega_q16);
-        int32_t target, imax;
+        int32_t target, imax, wcap;
         int32_t adv = ((m.omega_q16 >> 4) * FOC_ANGLE_ADV_Q2) >> 14;
 
         theta    = (uint16_t)(m.theta_hat + adv);
+        adv_i    = adv;
         m.id_ref = 0;
 
-        /* governor: speed ceiling and phase-current fold-back */
+        /* governor, phase-current fold-back: slow, down to zero */
         imax = foc_abs(m.i_ph[0]);
         if (foc_abs(m.i_ph[1]) > imax) imax = foc_abs(m.i_ph[1]);
         if (foc_abs(m.i_ph[2]) > imax) imax = foc_abs(m.i_ph[2]);
-        if (spd > W_MAX || imax > I_FOLD_MA)
+        if (imax > I_FOLD_MA)
         {
-            /* down to zero: with a floor above the throttle current an
-             * unloaded motor ignores the ceiling and runs to the voltage limit */
             m.iq_cap_ma -= GOV_STEP_MA;
             if (m.iq_cap_ma < 0) m.iq_cap_ma = 0;
         }
@@ -717,9 +932,37 @@ RAMFUNC static void control(uint16_t raw_a, uint16_t raw_b, uint8_t both_ok)
         {
             m.iq_cap_ma += GOV_STEP_MA;
         }
+        /* governor, speed ceiling: the allowed q current falls linearly over
+         * the last quarter of the speed range, is zero at W_MAX and goes
+         * negative above it. It acts on the reference at once: the former
+         * integrating cap needed 40 ms to come down from I_MAX_MA and an
+         * unloaded motor went through the ceiling meanwhile (65 000 eRPM
+         * for 30 000 on 2026-11-13).
+         * Zero is not enough as a floor: the shunt path is off by up to an
+         * amp at light load, and with a reference of 0 the motor kept
+         * accelerating (78 700 eRPM the same day). The ceiling may therefore
+         * brake, by GOV_BRAKE_MA at most, and only while the bus stays close
+         * to its value at the start: a lab supply does not absorb the
+         * energy a braking motor sends back. */
+        {
+            int32_t brake = (m.vbus_mv > (uint32_t)m.vbus_start_mv + GOV_BRAKE_DV_MV) ? 0 : GOV_BRAKE_MA;
+
+            wcap = (((W_MAX - spd) >> 10) * GOV_W_K_Q8) >> 8;
+            if (wcap > I_MAX_MA) wcap = I_MAX_MA;
+            if (wcap < -brake)   wcap = -brake;
+            if (wcap > m.iq_cap_ma) wcap = m.iq_cap_ma;
+        }
         target = m.iq_target_ma;
-        target = foc_clamp(target, -m.iq_cap_ma, m.iq_cap_ma);
-        if (m.reverse) target = -target;
+        if (target > wcap) target = wcap;
+        if (m.reverse)
+        {
+            target = -target;
+            if (m.iq_ref < -wcap) m.iq_ref = -wcap;    /* no slew on the way down */
+        }
+        else
+        {
+            if (m.iq_ref > wcap) m.iq_ref = wcap;
+        }
         if (m.iq_ref < target)
         {
             m.iq_ref += IQ_SLEW_MA_PER_TICK;
@@ -732,6 +975,19 @@ RAMFUNC static void control(uint16_t raw_a, uint16_t raw_b, uint8_t both_ok)
         }
 
         /* supervision */
+        if (spd > W_MAX + (W_MAX >> 1))
+        {
+            /* the ceiling did not hold: coast rather than run blind */
+            if (++m.ovs_ticks > MS_TO_TICKS(OVERSPEED_MS))
+            {
+                enter_fault(FOC_FAULT_OVERSPEED);
+                return;
+            }
+        }
+        else
+        {
+            m.ovs_ticks = 0;
+        }
         if (spd < W_MIN_RUN)
         {
             if (++m.stall_ticks > MS_TO_TICKS(STALL_MS))
@@ -744,8 +1000,21 @@ RAMFUNC static void control(uint16_t raw_a, uint16_t raw_b, uint8_t both_ok)
         {
             m.stall_ticks = 0;
         }
+        m.run_ticks++;
+        if (spd > m.run_omega_max_q16) m.run_omega_max_q16 = spd;
         if (foc_abs(m.flux_err_q14) > OBS_FLUX_ERR_MAX_Q14)
         {
+            if (m.desync_ticks == 0U)
+            {
+                m.dsy_n++;
+                m.dsy_run_ticks = m.run_ticks;
+                m.dsy_omega_q16 = m.omega_q16;
+                m.dsy_vd_mv     = m.vd;
+                m.dsy_vq_mv     = m.vq;
+                m.dsy_id_ma     = m.id_filt_x16 >> I_FILTER_SHIFT;
+                m.dsy_iq_ma     = m.iq_filt_x16 >> I_FILTER_SHIFT;
+                m.dsy_iq_ref_ma = m.iq_ref;
+            }
             if (++m.desync_ticks > MS_TO_TICKS(OBS_DESYNC_MS))
             {
                 enter_fault(FOC_FAULT_DESYNC);
@@ -767,6 +1036,12 @@ RAMFUNC static void control(uint16_t raw_a, uint16_t raw_b, uint8_t both_ok)
         else
         {
             m.stop_ticks = 0;
+            m.run_omega_q16 = m.omega_q16;
+            m.run_vd_mv     = m.vd;
+            m.run_vq_mv     = m.vq;
+            m.run_id_ma     = m.id_filt_x16 >> I_FILTER_SHIFT;
+            m.run_iq_ma     = m.iq_filt_x16 >> I_FILTER_SHIFT;
+            m.run_iq_ref_ma = m.iq_ref;
         }
         break;
     }
@@ -805,7 +1080,13 @@ RAMFUNC static void control(uint16_t raw_a, uint16_t raw_b, uint8_t both_ok)
 
     /* ---- Park, regulators, modulation ---- */
     {
-        int32_t s = foc_sin(theta), c = foc_cos(theta);
+        /* the currents were sampled FOC_ANGLE_ADV_Q2 / 4 periods before the
+         * middle of the period being computed: they are turned into d/q with
+         * the angle the frame had then, the voltage goes out with theta.
+         * With theta for both, the measured vector is turned by the advance
+         * (44 degrees at 65 000 eRPM) and the two regulators fight. */
+        uint16_t theta_i = (uint16_t)(theta - adv_i);
+        int32_t s = foc_sin(theta_i), c = foc_cos(theta_i);
         int32_t ia = m.ia >> 1, ib = m.ib >> 1;
         m.id = (ia * c + ib * s) >> 14;
         m.iq = (ib * c - ia * s) >> 14;
@@ -1266,6 +1547,7 @@ uint8_t foc_init(void)
      * bridge off. The loop is already running at this point. */
     Delay_Ms(20);
     m.cal_sum   = 0;
+    m.cal_sum_a = 0;
     m.cal_count = CAL_TICKS;
     for (wait_ms = 0; wait_ms < 200 && m.cal_count; wait_ms++)
     {
@@ -1275,6 +1557,19 @@ uint8_t foc_init(void)
     {
         outputs_disable();
         return 1;                          /* control loop is not running */
+    }
+    {
+        int32_t za = (int32_t)(m.cal_sum_a / CAL_TICKS);
+        int32_t zb = (int32_t)((m.cal_sum - m.cal_sum_a) / CAL_TICKS);
+
+        foc_zero_selftest[0] = (uint16_t)zb;
+        foc_zero_selftest[1] = (uint16_t)za;
+        if (foc_abs(za - zb) > ZERO_TEST_DIFF_LSB
+            || foc_abs(((za + zb) >> 1) - BOARD_I_ZERO_EXPECTED) > ZERO_TEST_RANGE_LSB)
+        {
+            outputs_disable();
+            return 1;                      /* the shunt path does not read zero with the bridge off */
+        }
     }
     m.vbus_filt_x16 = (((uint32_t)m.vbus_raw * VBUS_MV_Q10) >> 10) << VBUS_FILTER_SHIFT;
     foc_slow_update();
@@ -1295,12 +1590,22 @@ void foc_start(void)
     __disable_irq();
     if (m.state == FOC_STOPPED && m.k_tick_per_mv_q16 != 0 && m.vbus_mv >= VBUS_MIN_STARTUP_MV)
     {
-        m.state       = FOC_PRECHARGE;
-        m.state_ticks = 0;
-        m.oc_count    = 0;
-        m.miss_run    = 0;
-        m.sag_count   = 0;
-        m.ovr_win     = 0;
+        /* bridge off: the two shunt samples must agree. If they do not,
+         * current flows where none should, or the amplifier is disturbed:
+         * no start. */
+        if (foc_abs(m.i_a_ma - m.i_b_ma) > START_ZERO_DIFF_MA)
+        {
+            enter_fault(FOC_FAULT_SAMPLE);
+        }
+        else
+        {
+            m.state       = FOC_PRECHARGE;
+            m.state_ticks = 0;
+            m.oc_count    = 0;
+            m.miss_run    = 0;
+            m.sag_count   = 0;
+            m.ovr_win     = 0;
+        }
     }
     __enable_irq();
 }

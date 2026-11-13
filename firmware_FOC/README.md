@@ -42,7 +42,7 @@ TIM2's compare outputs are enabled (the compare event only reaches the ADC trigg
 
 ### Start-up
 
-`PRECHARGE` (low sides on, pulse shorter than the dead time) -> `ALIGN` (current vector held still, `START_I_MA`) -> `RAMP` (vector accelerated at `START_ACCEL_ERPM_PER_S`, observer running alongside) -> `RUN` once the observer speed agrees with the forced one for `START_HANDOFF_MS`. A throttle back at zero during `ALIGN` or `RAMP` aborts the start (coast). Throttle maps to a q-current reference with a slew; a governor folds it back above `ERPM_MAX` or `I_FOLD_MA`.
+`PRECHARGE` (low sides on, pulse shorter than the dead time) -> `ALIGN` (current vector brought from a quarter turn ahead to its angle, then held, `START_I_MA`) -> `RAMP` (vector accelerated at `START_ACCEL_ERPM_PER_S` up to `START_OL_MAX_ERPM`, observer running alongside) -> `RUN` once the observer speed agrees with the forced one for `START_HANDOFF_MS`. A throttle back at zero during `ALIGN` or `RAMP` aborts the start (coast). Throttle maps to a q-current reference with a slew; a governor folds it back above `ERPM_MAX` or `I_FOLD_MA`.
 
 ### Protections
 

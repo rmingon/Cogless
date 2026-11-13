@@ -43,6 +43,7 @@ typedef enum
     FOC_FAULT_OVERTEMP,        /* raised by main() from the NTC               */
     FOC_FAULT_OVERRUN,         /* control loop too late for too long          */
     FOC_FAULT_SAMPLE,          /* shunt samples missing (ADC trigger problem)  */
+    FOC_FAULT_OVERSPEED,       /* speed stayed 50 % above the ceiling           */
 } foc_fault_t;
 
 /* Returns 0 when the control loop is running and the shunt offset is
@@ -54,6 +55,10 @@ uint8_t       foc_init(void);
  * self-test ended: about 20050 and 40320 when the triggers are right, a few
  * hundred when they fire at the TIM2 reset, 0xFFFF when nothing converted. */
 extern volatile uint16_t foc_trig_selftest[2];
+/* Shunt zero at boot with the bridge off, raw LSB: [0] sample B, [1] sample
+ * A. foc_init() returns 1 when they differ by more than 40 LSB (1.6 A) or
+ * sit more than 150 LSB from mid-scale. */
+extern volatile uint16_t foc_zero_selftest[2];
 
 /* Call once per millisecond from main(): the few divisions of the
  * controller (Vbus scaling, speed in rpm) live here, not in the loop. */
