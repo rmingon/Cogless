@@ -2,12 +2,22 @@
 
 Sensorless field-oriented control for the Cogless ESC (CH32M007G8R6: RISC-V RV32EmC core at 48 MHz, integrated 3-phase gate driver, one shunt, one PGA, one ADC). This is the FOC counterpart of the six-step firmware in `../firmware_DShot/`; both share the board definition (`User/board.h`) and the bring-up findings listed there.
 
+## Status
+
+Experimental. Bench state on 2026-11-13, 12.4 V current-limited supply, unloaded EMAX RS2205 2300KV, autorun test build:
+
+- starts three times out of three (align, forced ramp, hand-off to the observer near 9 300 eRPM);
+- holds the 30 000 eRPM ceiling of the test build without overshoot, no fault, no missed sample;
+- the measurement pattern is loud at low speed (10 kHz tone) and costs current ripple on this 3 uH motor.
+
+Not validated yet: any load or propeller, speeds above the test ceiling, the RC throttle input on a running motor, a restart on a spinning rotor, a battery instead of the lab supply.
+
 ## Architecture
 
 | File | Role |
 |---|---|
 | `User/board.h` | pin map, divider and shunt scaling (copied from the six-step firmware, keep in sync) |
-| `User/motor_params.h` | R, L, KV, pole pairs of the motor; the flux linkage is derived from KV |
+| `User/motor_params.h` | R, L, KV, pole pairs of the motor; the flux linkage is a measured value, or derived from KV |
 | `User/foc_config.h` | PWM, sampling windows, loop gains, start-up, limits, test switches |
 | `User/foc.c` | the control loop (TIM1 update interrupt) and the command/status API |
 | `User/foc_math.c` | 1024-entry sine table, integer square root |
@@ -37,8 +47,8 @@ TIM2's compare outputs are enabled (the compare event only reaches the ADC trigg
 
 1. Clarke, then an Ortega-style **flux observer**: `psi += (v - R i) dt + gain (psi - L i)(1 - |psi - L i|^2)`, flux in Q14 per unit of the rotor flux.
 2. A **quadrature PLL** on `psi - L i` gives the electrical angle and speed; no `atan2`.
-3. Park with the estimated angle (advanced by the known loop delay), **PI regulators** on d and q tuned from R and L (`CC_BW_HZ`).
-4. Inverse Park, **min/max injection** (equivalent to SVM), compare values and sampling triggers.
+3. d/q currents from the per-phase update described above, with the estimated angle of the sampling instant; **PI regulators** on d and q tuned from R and L (`CC_BW_HZ`).
+4. Inverse Park with the angle advanced by the known loop delay, **min/max injection** (equivalent to SVM), compare values and sampling triggers.
 
 ### Start-up
 
@@ -57,9 +67,9 @@ The loop needs about ten samples per electrical period: 20 kHz PWM gives ~2 kHz 
 Use a current-limited supply, no propeller, and read the bench values before trusting the software limits (see the root README about the burned 1503).
 
 1. **Current path**: `foc_diag.i_offset_lsb` must sit near 2048. Then build with `FOC_PROBE_ALIGN_MV` non-zero (and `TEST_AUTORUN 1` or a throttle source): `ALIGN` ramps a d-axis voltage from 0 up to that ceiling, PI bypassed, and stays there until the throttle returns to 0. The ramp also holds once the measured current reaches `FOC_PROBE_I_MAX_MA`. The rotor is locked and whines at 10 kHz (measurement pattern): this build never spins. Read `m.id_filt_x16 / 16`: it must be positive (negative means `SHUNT_SIGN -1`) and settle near `FOC_PROBE_I_MAX_MA`. The supply ammeter does not show the phase current but input power / bus voltage: expect a few tens of mA above the idle current for several amps in the phases. A supply current that rises by more than ~0.3 A or reaches its limit while the firmware reads a few amps means the measurement is wrong. `m.probe_ia_avg` / `probe_ib_avg` are raw averages of the up-count and down-count shunt samples over all periods: the phase and the sign they read alternate from one period to the next, so they mean little on their own. Supply limited to ~3 A, never a battery: the software current checks rely on the very measurement being validated. Without this check the current loop can run away into the hardware break (seen 2026-10-02: 552 mA measured, CMP2 trip).
-2. **Sampling**: `foc_diag.sample_miss` and `phase_err` must stay at 0 while running; `isr_max_ticks` must stay well below `2 * PWM_PERIOD_TICKS` (2400). Set `TIM2_SKEW_TICKS` from a scope if the B sample is off.
+2. **Sampling**: `foc_diag.sample_miss` and `phase_err` must stay at 0 while running; `sample_invalid` counts every other period while the measurement pattern runs, which is expected. `isr_max_ticks` must stay below `2 * PWM_PERIOD_TICKS` (2400; 1835 measured). With the rotor held in `ALIGN` the q voltage (`m.al_vq_min` / `al_vq_max`) must sit near 0 (-33 to -10 mV measured): if not, the two samples are not mirrored, trim `SHUNT_DOWN_SKEW_TICKS`, or `TIM2_SKEW_TICKS` from a scope.
 3. **Observer**: in `RUN`, `foc_diag.flux_err_q14` should hover near 0 and `foc_trace[]` (debugger) shows `theta_hat` against `theta_used`, `id`, `iq`.
-4. **Motor parameters**: wrong R or L mostly shift the low-speed hand-off; adjust `START_HANDOFF_ERPM` upwards if the hand-off is rough.
+4. **Motor parameters**: L sets the current-loop gain, so it matters for the start: 8 uH entered for a 3 uH motor made the forced start unreliable. The ripple between the two samples of a vector gives it (`m.al_up_e` / `al_dn_e`: L = V dt / di). Wrong R or flux mostly shift the low-speed hand-off; adjust `START_HANDOFF_ERPM` upwards if the hand-off is rough.
 
 ## Building outside MounRiver
 

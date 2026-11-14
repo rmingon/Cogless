@@ -19,6 +19,13 @@
   <img src="3d.png" alt="Cogless 3D render" width="720">
 </p>
 
+<p align="center">
+  <a href="https://www.youtube.com/shorts/2QtRYSxL8hg">
+    <img src="https://img.youtube.com/vi/2QtRYSxL8hg/maxresdefault.jpg" alt="Cogless running a motor, video on YouTube" width="360">
+  </a><br>
+  <sub>▶ Watch the board run a motor on YouTube</sub>
+</p>
+
 ---
 
 ## Overview
@@ -29,7 +36,7 @@ The **WCH CH32M007G8R6** integrates on a single die everything the brain of an E
 
 | | |
 |---|---|
-| **Control** | Sensorless six-step (trapezoidal) commutation, back-EMF sensing |
+| **Control** | Sensorless six-step (trapezoidal) commutation, back-EMF sensing. Experimental sensorless FOC as a second firmware |
 | **Start-up** | Automatic motor detection and tuning, stored in flash |
 | **Protection** | Hardware over-current break, cycle-by-cycle current limit, voltage and thermal derating |
 | **Openness** | KiCad sources, fabrication outputs and firmware, dual-licensed |
@@ -77,7 +84,14 @@ The full KiCad project (schematic, routed board) and the fabrication outputs (BO
 
 ## Firmware
 
-The firmware lives in [`firmware_DShot/`](firmware_DShot/) as a MounRiver Studio 2 project, with its own [README](firmware_DShot/README.md) covering the internals, the test modes and the bring-up notes.
+Two firmwares share the board, each a MounRiver Studio 2 project with its own README covering the internals, the test modes and the bring-up notes:
+
+| Firmware | Control | State |
+|---|---|---|
+| [`firmware_DShot/`](firmware_DShot/) ([README](firmware_DShot/README.md)) | Six-step, back-EMF zero crossings | The reference firmware, described below |
+| [`firmware_FOC/`](firmware_FOC/) ([README](firmware_FOC/README.md)) | Field-oriented control, single shunt, flux observer | Experimental: starts and runs an unloaded motor on the bench, not validated under load |
+
+The tables below describe the six-step firmware.
 
 ### Features
 
@@ -91,7 +105,7 @@ The firmware lives in [`firmware_DShot/`](firmware_DShot/) as a MounRiver Studio
 | Servo PWM input | 1000 to 2000 µs on the control header | Implemented, bench validation pending |
 | Load test | Power stage under a real propeller or vehicle load | In progress |
 | DShot input, telemetry | Digital throttle protocol | Planned |
-| Field-oriented control | Sinusoidal drive from the same hardware | Planned |
+| Field-oriented control | Sinusoidal drive from the same hardware, in [`firmware_FOC/`](firmware_FOC/) | Experimental, bench only (unloaded motor, 20 kHz PWM) |
 
 ### Protections
 
@@ -130,8 +144,10 @@ The firmware lives in [`firmware_DShot/`](firmware_DShot/) as a MounRiver Studio
 |---|---|
 | [`hardware/`](hardware/) | KiCad 10 project: schematic, PCB |
 | [`hardware/production/`](hardware/production/) | Fabrication outputs: BOM, placement, netlist, Gerber archive |
-| [`firmware_DShot/`](firmware_DShot/) | Firmware, MounRiver Studio 2 project |
+| [`firmware_DShot/`](firmware_DShot/) | Six-step firmware, MounRiver Studio 2 project |
 | [`firmware_DShot/User/`](firmware_DShot/User/) | Cogless firmware sources |
+| [`firmware_FOC/`](firmware_FOC/) | Experimental FOC firmware, MounRiver Studio 2 project |
+| [`firmware_FOC/User/`](firmware_FOC/User/) | Cogless firmware sources |
 | [`LICENSE-HARDWARE`](LICENSE-HARDWARE) | CERN-OHL-S v2 |
 | [`LICENSE-FIRMWARE`](LICENSE-FIRMWARE) | GPL-3.0 |
 | [`LICENSE-COMMERCIAL.md`](LICENSE-COMMERCIAL.md) | Commercial licensing |
@@ -162,6 +178,6 @@ Cogless is **dual-licensed**: open source under strong copyleft licences, or und
 | Use, study, modify, build or sell Cogless, and publish your modified design files and firmware under the same licences | Open source, free of charge |
 | Ship a product based on Cogless without publishing your changes, or combine the firmware with proprietary code | [Commercial licence](LICENSE-COMMERCIAL.md) |
 
-**Third-party files.** The WCH SDK files in `firmware_DShot/Core/`, `Peripheral/`, `Startup/`, `Debug/`, and the `system_ch32v00X.*`, `ch32v00X_it.*` and `ch32v00X_conf.h` files in `User/`, are copyright Nanjing Qinheng Microelectronics (WCH) and remain under WCH's own terms. They are not covered by the Cogless licences.
+**Third-party files.** The WCH SDK files in the `Core/`, `Peripheral/`, `Startup/` and `Debug/` folders of `firmware_DShot/` and `firmware_FOC/`, and the `system_ch32v00X.*`, `ch32v00X_it.*` and `ch32v00X_conf.h` files in `User/`, are copyright Nanjing Qinheng Microelectronics (WCH) and remain under WCH's own terms. They are not covered by the Cogless licences.
 
 <p align="center"><sub>Copyright © 2026 Ronan Mingon</sub></p>
