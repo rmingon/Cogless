@@ -6,8 +6,9 @@
  *
  * Control tick = one PWM period (PWM_FREQ_HZ), in the TIM1 update
  * interrupt at the bottom of the centre-aligned count:
- *   - two shunt samples per period (TIM2 CC1 and CC3 triggers) give
- *     two phase currents, the third is the negated sum
+ *   - two mirrored shunt samples per period (TIM2 CC3 on the up-count,
+ *     CC1 on the down-count) give one phase current free of ripple, two
+ *     consecutive periods give two phases, the third is the negated sum
  *   - Clarke / Park, flux observer + PLL (angle, speed), PI on d and q,
  *     inverse Park, min/max injection SVM, sampling windows
  *   - I/f start-up, speed ceiling, current fold-back, faults
@@ -36,7 +37,7 @@ typedef enum
 {
     FOC_FAULT_NONE = 0,
     FOC_FAULT_HW_OVERCURRENT,  /* CMP2 tripped the TIM1 break input          */
-    FOC_FAULT_SW_OVERCURRENT,  /* shunt sample above I_SW_FAULT_MA            */
+    FOC_FAULT_SW_OVERCURRENT,  /* shunt sample or filtered d/q current above I_SW_FAULT_MA */
     FOC_FAULT_DESYNC,          /* observer lost the flux while running        */
     FOC_FAULT_STALL,           /* start-up never handed off, or speed collapsed */
     FOC_FAULT_UNDERVOLTAGE,    /* bus sag, or raised by main() from the cells  */
@@ -55,8 +56,8 @@ uint8_t       foc_init(void);
  * self-test ended: about 20050 and 40320 when the triggers are right, a few
  * hundred when they fire at the TIM2 reset, 0xFFFF when nothing converted. */
 extern volatile uint16_t foc_trig_selftest[2];
-/* Shunt zero at boot with the bridge off, raw LSB: [0] sample B, [1] sample
- * A. foc_init() returns 1 when they differ by more than 40 LSB (1.6 A) or
+/* Shunt zero at boot with the bridge off, raw LSB: [0] regular group,
+ * [1] injected group. foc_init() returns 1 when they differ by more than 40 LSB (1.6 A) or
  * sit more than 150 LSB from mid-scale. */
 extern volatile uint16_t foc_zero_selftest[2];
 
@@ -93,11 +94,11 @@ typedef struct
     uint16_t isr_max_ticks;   /* longest control interrupt, TIM1 ticks        */
     uint16_t overrun;         /* control ticks lost since foc_init            */
     uint16_t sample_miss;     /* ticks without both shunt samples             */
-    uint16_t sample_invalid;  /* ticks whose windows could not be enforced    */
+    uint16_t sample_invalid;  /* ticks with no vector wide enough to sample   */
     uint16_t phase_err;       /* update interrupts not at the bottom          */
     int16_t  flux_err_q14;    /* observer radius error, 0 = on the circle     */
-    int32_t  i_a_ma;          /* last shunt sample A (one high side), mA      */
-    int32_t  i_b_ma;          /* last shunt sample B (two high sides), mA     */
+    int32_t  i_a_ma;          /* last shunt sample on the up-count, mA        */
+    int32_t  i_b_ma;          /* last shunt sample on the down-count, mA      */
     int32_t  i_offset_lsb;    /* PGA output at zero current                   */
     uint8_t  fault_state;     /* foc_state_t when the last fault was raised   */
     int32_t  fault_i_ma;      /* largest phase current at the last fault      */

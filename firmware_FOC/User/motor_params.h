@@ -16,7 +16,13 @@
 #define MOTOR_POLE_PAIRS         7U
 #define MOTOR_KV_RPM_V           2300U
 #define MOTOR_R_MOHM             15U      /* phase resistance = phase-to-phase / 2 */
-#define MOTOR_L_UH               8U       /* phase inductance = phase-to-phase / 2 */
+/* Phase inductance = phase-to-phase / 2. Read on the board, 2026-11-13:
+ * with one high side on for 96 to 108 timer ticks (2.0 to 2.25 us) between
+ * the up-count and the down-count shunt samples, at 12.3 V, the phase
+ * current rose by 4.6 to 4.9 A (m.al_up_x / al_dn_x): 3.3 to 4.0 uH. The
+ * 8 uH used until then made the current loop 2.4 times too stiff and hid
+ * how large the ripple of the measurement pattern is on this motor. */
+#define MOTOR_L_UH               3U
 /* Flux linkage read on the board, 2026-11-13: |v| / w with the current near
  * zero at about 30 000 eRPM gave 392 to 413 uWb on three runs (1.25 V of
  * commanded voltage for 3180 rad/s), against 342 uWb from the 2300 KV

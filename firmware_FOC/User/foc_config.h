@@ -29,14 +29,27 @@
 #define PWM_CCR_MIN              70U
 
 /* ------------------------------------------------ single-shunt sampling
- * The shunt is read twice per period on the up-count of TIM1. TIM2 is
- * reset by TIM1 at every bottom and carries both triggers:
- *   B: TIM2 CC1 -> regular group,
- *      inside the vector where two high sides conduct:  i_dc = -i(min phase)
- *   A: TIM2 CC3 -> injected group (then Vbus, NTC),
- *      inside the vector where one high side conducts:  i_dc = +i(max phase)
- * Both windows are stretched to SHUNT_MIN_WINDOW_TICKS when the modulation
- * makes them shorter; the volt-seconds removed are given back next period.
+ * One active vector is read per period, twice: on the up-count of TIM1 and
+ * at the mirrored instant on the down-count. TIM2 is reset by TIM1 at every
+ * bottom and carries both triggers:
+ *   up:   TIM2 CC3 -> injected group (then Vbus, NTC)
+ *   down: TIM2 CC1 -> regular group
+ * The vector is either the one where one high side conducts
+ * (i_dc = +i of the phase with the longest pulse) or the one where two
+ * conduct (i_dc = -i of the phase with the shortest pulse); consecutive
+ * periods read different phases, the third current is the negated sum.
+ * Why twice: the PWM voltage of a period is symmetric around the top of
+ * the count, so the current ripple is antisymmetric around it and the mean
+ * of two mirrored samples is the current at the top, which is the mean
+ * current. A single sample sits on the slope of the ripple instead: on
+ * this 3 uH motor that was about 2 A of error, turning with the sector
+ * (2026-11-13: at standstill the regulator needed 99 mV on d and 140 mV on
+ * q to "hold 4 A on d", i.e. the real current vector was about 55 degrees
+ * away from the measured one, and the forced start failed one time in
+ * three).
+ * Both windows are still stretched to SHUNT_MIN_WINDOW_TICKS when the
+ * modulation makes them shorter; the volt-seconds are given back next
+ * period.
  */
 /* edge -> ADC trigger: dead time + switching ringing + PGA settling, ~1 us */
 #define SHUNT_TRIG_DELAY_TICKS   48U
@@ -46,16 +59,30 @@
  * pushed apart by this much (about 0.8 V on 12 V) and the ticks given back
  * next period, which rings the windings at fPWM / 2. */
 #define SHUNT_MIN_WINDOW_TICKS   96U
-/* 1: smallest pattern (push W - d), shunt sampled on one period out of two
- * while a pattern runs: about a third of the pattern ripple and noise once
- * the motor turns, foc_diag.sample_invalid then counts every odd period
- * and is no longer a warning sign. 0: push W + d, both periods sampled. */
-#define SHUNT_PATTERN_MINIMAL    0
+/* 1: smallest pattern (push W - d): the sampled vector is exactly W wide,
+ * the shunt is read on one period out of two while a pattern runs, and
+ * foc_diag.sample_invalid counts every odd period (not a warning sign).
+ * 0: push W + d, both periods sampled, but the even vector grows to W + 2 d
+ * and with it the ripple: up to three times W just before the pattern
+ * stops. On the 3 uH motor that was 17.8 A between the two samples of one
+ * vector during the forced ramp (2026-11-13), and in simulation the rotor
+ * swings +/- 50 degrees around the forced field instead of 15. */
+#define SHUNT_PATTERN_MINIMAL    1
 /* TIM2 CNT minus TIM1 CNT during the up-count (reset latency). Measured
  * 2026-10-02: TIM2 33 / TIM1 46 at the interrupt entry, minus ~5 ticks
  * between the two reads */
 #define TIM2_SKEW_TICKS          (-8)
 #define ADC_SHUNT_SAMPLE         ADC_SampleTime_CyclesMode2   /* 11.5 ADC clocks = 23 ticks, as validated on the six-step firmware */
+/* length of that sampling window in timer ticks: the down-count trigger
+ * fires this much earlier so the two windows mirror each other */
+#define SHUNT_SAMPLE_TICKS       23U
+/* added to the down-count trigger, ticks. 0 = exact mirror of the up-count
+ * one around the top of the count. Bench trim: with the rotor held still in
+ * ALIGN the q voltage (m.al_vq_min / max) must sit near 0. */
+#define SHUNT_DOWN_SKEW_TICKS    0
+/* injected sequence (shunt 24 ADC clocks, then two slow channels of 68):
+ * 160 ADC clocks = 320 ticks. The down-count trigger must come after it. */
+#define ADC_INJ_SEQ_TICKS        320U
 #define ADC_SLOW_SAMPLE          ADC_SampleTime_CyclesMode5   /* 33k/8.2k dividers, NTC    */
 /* +1: the PGA output rises when current flows from the low sides to the
  * battery minus (motoring current on the sampled phase reads positive).
@@ -76,7 +103,9 @@
 
 /* --------------------------------------------------------- current loop
  * PI on d and q, gains from the motor model: Kp = L wc, Ki = R wc. */
-#define CC_BW_HZ                 500U
+/* 300 Hz: with a pattern running a phase current arrives every other
+ * period and the d/q estimate needs a few of them */
+#define CC_BW_HZ                 300U
 #define CC_W_RAD                 (6.283185307 * CC_BW_HZ)
 #define CC_KP_Q16                ((int32_t)(MOTOR_L_UH * 1e-6 * CC_W_RAD * 65536.0 + 0.5))        /* mV per mA, Q16 */
 #define CC_KI_Q16                ((int32_t)(MOTOR_R_MOHM * 1e-3 * CC_W_RAD * 65536.0 / CTRL_TICK_HZ + 0.5))
@@ -107,8 +136,12 @@
 #define PLL_KP_Q16               ((int32_t)(2.0 * PLL_ZETA * PLL_WN * PLL_DT * 0.63662 * 65536.0 + 0.5))
 #define PLL_KI_Q20               ((int32_t)(PLL_WN * PLL_WN * PLL_DT * PLL_DT * 0.63662 * 1048576.0 + 0.5))
 /* angle advance applied to the estimate, in quarter PWM periods: the
- * sample is ~2.25 periods old when its voltage set becomes active */
+ * estimate is ~2.25 periods old when its voltage set becomes active */
 #define FOC_ANGLE_ADV_Q2         9
+/* age of the measured phase current, same unit: it is the one at the top
+ * of the previous period, 2 periods before the middle of the period being
+ * computed */
+#define FOC_ANGLE_ADV_I_Q2       8
 /* observer radius error (Q14, 8192 = 50 %) tolerated in closed loop */
 #define OBS_FLUX_ERR_MAX_Q14     8192
 #define OBS_DESYNC_MS            200U
@@ -199,10 +232,9 @@
  * in the phases (simulated on the 8 uH / 15 mohm motor). That is the check:
  * a supply current rising by more than ~0.3 A, or hitting its limit, while
  * the firmware reads a few amps means the measurement is wrong.
- * m.probe_ia_avg / probe_ib_avg are raw shunt averages: the measurement
- * pattern is always active at these voltages, samples A and B change phase
- * and sign on every other tick and carry the pattern ripple, so "A near 0,
- * B negative by 1 to 3 A" is the normal picture, not a sign error.
+ * m.probe_ia_avg / probe_ib_avg are raw averages of the up-count and
+ * down-count shunt samples over all periods: the phase and the sign they
+ * read alternate from one period to the next, so they mean little alone.
  * Phase current ~ (V - dead-time loss) / (1.5 R): on a 15 mohm motor the
  * full 600 mV would be about 27 A, so this value is only the ceiling of
  * the ramp below. Limit the supply to ~3 A, no propeller. The probe ends
@@ -231,15 +263,24 @@
 /* speed ceiling of the autorun build: an unloaded motor reaches the voltage
  * limit at any positive q current, the first spins stay slow instead */
 #define TEST_AUTORUN_ERPM_MAX    30000U
-/* shunt sample above this in the autorun build: SW over-current fault. The
- * bench runs at 3 to 4 A, a sample at 12 A is already a loss of control */
+/* filtered d or q current above this in the autorun build: SW over-current
+ * fault. The bench runs at 3 to 4 A, 12 A on the filtered value (0.8 ms) is
+ * a loss of control. It is no longer applied to the single samples: they
+ * carry the ripple of the measurement pattern, 15 to 18 A at the peaks on
+ * the 3 uH motor with 4 A of mean current (simulated, and 17.8 A between
+ * two samples was read on the board). */
 #define TEST_AUTORUN_I_TRIP_MA   12000
+/* single shunt sample above this in the autorun build: same fault */
+#define TEST_AUTORUN_I_RAW_TRIP_MA 25000
 #define TEST_AUTORUN_ON_MS       10000U
 #define TEST_AUTORUN_OFF_MS      15000U    /* an unloaded rotor needs more than 8 s to coast to a stop */
 
 /* ------------------------------------------------------------ sanity */
 #if (2U * SHUNT_MIN_WINDOW_TICKS + SHUNT_TRIG_DELAY_TICKS) > PWM_CCR_MAX / 2U
 #error "sampling windows too long for this PWM period"
+#endif
+#if (2U * (SHUNT_TRIG_DELAY_TICKS + SHUNT_SAMPLE_TICKS)) > (PWM_PERIOD_TICKS - ADC_INJ_SEQ_TICKS)
+#error "no room for the injected sequence between the two shunt samples"
 #endif
 #if I_FOLD_MA >= I_SW_FAULT_MA
 #error "I_FOLD_MA must stay below I_SW_FAULT_MA"

@@ -57,21 +57,36 @@ enum { PH_U = 0, PH_V = 1, PH_W = 2 };
 /* speed ceiling: q current per unit of (W_MAX - speed) >> 10, Q8; full
  * current a quarter of the range below the ceiling */
 #define GOV_W_K_Q8             ((int32_t)(((int64_t)I_MAX_MA * 256) / (((int32_t)W_MAX >> 2) >> 10)))
+/* software over-current: on each shunt sample, and on the filtered d/q
+ * currents (the bench build is tighter on both) */
 #if TEST_AUTORUN
-#define I_TRIP_MA              TEST_AUTORUN_I_TRIP_MA
+#define I_TRIP_MA              TEST_AUTORUN_I_RAW_TRIP_MA
+#define I_FILT_TRIP_MA         TEST_AUTORUN_I_TRIP_MA
 #else
 #define I_TRIP_MA              I_SW_FAULT_MA
+#define I_FILT_TRIP_MA         I_SW_FAULT_MA
 #endif
 #define START_I_STEP_MA        ((((int32_t)START_I_MA * 1000L) / ((long)START_I_RAMP_MS * (long)CTRL_TICK_HZ)) + 1)
 #define CAL_TICKS              128U                               /* 2 samples per tick -> 256 samples */
 #define CAL_SHIFT              8U
 #define I_CLAMP_MA             32000                              /* keeps the Clarke products inside 32 bits */
+/* The shunt sample is the value held at the END of the ADC sampling window.
+ * On the up-count that instant sits SHUNT_A_MAX_TICKS after the edge that
+ * opens the vector, or in the middle of the vector when it is shorter than
+ * twice that; the down-count sample is its mirror around the top. */
+#define SHUNT_A_MAX_TICKS      ((int32_t)(SHUNT_TRIG_DELAY_TICKS + SHUNT_SAMPLE_TICKS))
+/* highest opening edge of a sampled vector: above it the down-count
+ * trigger would fall inside the injected sequence started on the up-count
+ * (the ADC then delays it, and the sample lands outside the vector) */
+#define SHUNT_UP_CCR_MAX       ((int32_t)PWM_PERIOD_TICKS - (int32_t)((ADC_INJ_SEQ_TICKS + 16U) / 2U) - SHUNT_A_MAX_TICKS)
+#define SAMP_PH_NONE           3U
 
 typedef struct
 {
-    uint8_t ph_max;     /* phase with the longest high-side pulse: sample A = +i      */
-    uint8_t ph_min;     /* phase with the shortest high-side pulse: sample B = -i     */
-    uint8_t valid;      /* both windows at least SHUNT_MIN_WINDOW_TICKS wide          */
+    uint8_t ph;         /* phase read by the two shunt samples of that period         */
+    uint8_t neg;        /* 0: one high side conducts, shunt = +i(ph)                  */
+                        /* 1: two high sides conduct, shunt = -i(ph)                  */
+    uint8_t valid;      /* the sampled vector is at least SHUNT_MIN_WINDOW_TICKS wide */
     uint8_t bridge;     /* bridge was on during that period                           */
     int16_t va_mv;      /* alpha / beta voltage applied in that period, after the     */
     int16_t vb_mv;      /* window stretching and clamping (observer input)            */
@@ -109,7 +124,10 @@ typedef struct
     uint32_t cal_sum;
     volatile uint16_t cal_count;
     int32_t  i_ph[3];                      /* phase currents, mA              */
-    int32_t  i_a_ma, i_b_ma;               /* last shunt samples, mA          */
+    int32_t  i_a_ma, i_b_ma;               /* last shunt samples, mA: up-count, down-count */
+    uint8_t  samp_ph;                      /* phase of the last valid sample, SAMP_PH_NONE after a stop */
+    int32_t  i_meas;                       /* that phase current, mA          */
+    uint8_t  mod_ph;                       /* phase picked for the period computed last */
     int32_t  ia, ib;                       /* alpha / beta, mA                */
     int32_t  id, iq;                       /* d / q, mA                       */
     int32_t  id_prev, iq_prev;             /* previous tick, for the two-period mean */
@@ -195,6 +213,14 @@ typedef struct
      * still turning sweeps its back-EMF through them (about 40 mV per
      * 1000 eRPM with a 400 uWb motor). */
     int16_t  al_vq_min, al_vq_max;
+    /* shunt samples over the same 51 ms, mA, as read (before the sign of
+     * the vector): up-count and down-count, even and odd periods, and what
+     * each period read (bits 0-1 phase, bit 2 set = two high sides, -i).
+     * (down - up) / 2 is the ripple the single sample used to sit on. */
+    int32_t  al_ud[4];
+    int16_t  al_up_e, al_dn_e, al_up_o, al_dn_o;
+    uint8_t  al_ph_e, al_ph_o;
+    int32_t  ud_max;                       /* largest |up - down| of this run, mA */
     uint32_t al_sweep_q16;                 /* angle still to give back in the ALIGN sweep */
     /* this RUN: ticks since the hand-off, highest observer speed, and the
      * picture at the last time the flux error left its band (dsy_n times) */
@@ -229,8 +255,8 @@ static foc_t m;
  * [1] battery divider, [2] NTC, [3] PGA output (~2048 at zero current).
  * Three equal values mean the channel selection is not effective. */
 volatile uint16_t adc_selftest[4];
-/* Shunt zero at boot, bridge off: [0] sample B (regular group), [1] sample A
- * (injected group), raw LSB. Both read the same idle amplifier: they must
+/* Shunt zero at boot, bridge off: [0] regular group, [1] injected group,
+ * raw LSB. Both read the same idle amplifier: they must
  * agree and sit near mid-scale. A difference means current in the shunt, or
  * a disturbed amplifier, with the bridge off: the board must not be driven. */
 #define ZERO_TEST_DIFF_LSB   40      /* 1.6 A */
@@ -240,9 +266,10 @@ volatile uint16_t foc_zero_selftest[2];
 
 /* History of the last FOC_HIST_LEN driven periods, one row per period. It
  * stops when the bridge goes off, so after a fault it shows the lead-up.
- * Row: [0] shunt sample A, mA  [1] shunt sample B, mA
- *      [2] flags: bits 0-1 phase of A, bits 2-3 phase of B, 0x10 windows
- *          valid, 0x20 both conversions done, 0x40 odd period
+ * Row: [0] shunt sample on the up-count, mA  [1] on the down-count, mA
+ *      [2] flags: bits 0-1 phase read, 0x04 two high sides (shunt = -i),
+ *          0x10 vector wide enough, 0x20 both conversions done, 0x40 odd
+ *          period
  *      [3] id  [4] iq (mA, as computed one period earlier)
  *      [5] vd  [6] vq (mV, commanded one period earlier)   [7] tick
  * The newest row is (foc_hist_n - 1) % FOC_HIST_LEN.
@@ -290,8 +317,8 @@ RAMFUNC static inline void write_regs(uint32_t cu, uint32_t cv, uint32_t cw, uin
     TIM1->CH1CVR = cu;
     TIM1->CH2CVR = cv;
     TIM1->CH3CVR = cw;
-    TIM2->CH3CVR = trig_a;     /* injected group: sample A, Vbus, NTC */
-    TIM2->CH1CVR = trig_b;     /* regular group: sample B             */
+    TIM2->CH3CVR = trig_a;     /* injected group: shunt on the up-count, Vbus, NTC */
+    TIM2->CH1CVR = trig_b;     /* regular group: shunt on the down-count           */
 }
 
 RAMFUNC static inline int32_t raw_to_ma(uint16_t raw)
@@ -420,8 +447,14 @@ RAMFUNC static inline void observer_reset(uint16_t theta)
  * vd/vq (mV) -> three compare values + the two sampling triggers.
  * Fills the descriptor of the period these registers will drive.
  *
- * Sampling windows. On the up-count, Vb = [c_lo, c_mid] and Va = [c_mid,
- * c_hi] must both last at least SHUNT_MIN_WINDOW_TICKS (W). When they do
+ * Sampling. One vector per period is read, on the up-count and at the
+ * mirrored instant on the down-count (see foc_config.h): Va = [c_mid, c_hi]
+ * gives +i of the phase with the longest pulse, Vb = [c_lo, c_mid] gives -i
+ * of the one with the shortest. The vector is chosen so that consecutive
+ * periods read different phases.
+ *
+ * Windows. On the up-count, Vb = [c_lo, c_mid] and Va = [c_mid,
+ * c_hi] are both kept at least SHUNT_MIN_WINDOW_TICKS (W) wide. When they are
  * not, a measurement pattern p is added to the nominal compare values:
  * on an even tick p is computed from the nominal order (lo pushed down by
  * W + d1, hi pushed up by W + d2, only for the short windows), on the odd
@@ -545,14 +578,33 @@ RAMFUNC static void modulate(uint16_t theta, sample_desc_t *d)
     if (cc[lo] > cc[mid]) { t = lo; lo = mid; mid = t; }
     d1 = cc[mid] - cc[lo];
     d2 = cc[hi] - cc[mid];
-    if (d1 < (int32_t)SHUNT_MIN_WINDOW_TICKS - 2 || d2 < (int32_t)SHUNT_MIN_WINDOW_TICKS - 2)
     {
-        valid = 0;                               /* one window still too short (odd tick of a mixed case) */
-    }
+        /* which vector to read: one that is wide enough, and whose phase is
+         * not the one read in the previous period when there is a choice */
+        uint8_t ok_a  = (uint8_t)(d2 >= (int32_t)SHUNT_MIN_WINDOW_TICKS - 2 && cc[mid] <= SHUNT_UP_CCR_MAX);
+        uint8_t ok_b  = (uint8_t)(d1 >= (int32_t)SHUNT_MIN_WINDOW_TICKS - 2 && cc[lo]  <= SHUNT_UP_CCR_MAX);
+        uint8_t use_a = (uint8_t)(ok_a && (!ok_b || hi != m.mod_ph));
+        int32_t cx    = use_a ? cc[mid] : cc[lo];        /* edge that opens the vector on the up-count */
+        int32_t a     = (use_a ? d2 : d1) >> 1;          /* sampling instant after that edge           */
 
-    write_regs((uint32_t)cc[PH_U], (uint32_t)cc[PH_V], (uint32_t)cc[PH_W],
-               (uint32_t)(cc[mid] + (int32_t)SHUNT_TRIG_DELAY_TICKS + TIM2_SKEW_TICKS),
-               (uint32_t)(cc[lo] + (int32_t)SHUNT_TRIG_DELAY_TICKS + TIM2_SKEW_TICKS));
+        if (!ok_a && !ok_b)
+        {
+            valid = 0;                           /* no vector wide enough this period */
+            a     = (int32_t)SHUNT_MIN_WINDOW_TICKS / 2;
+        }
+        if (a > SHUNT_A_MAX_TICKS) a = SHUNT_A_MAX_TICKS;
+        d->ph    = use_a ? hi : lo;
+        d->neg   = use_a ? 0U : 1U;
+        if (valid) m.mod_ph = d->ph;             /* last phase really read */
+
+        /* both triggers open a sampling window that ENDS at the wanted
+         * instant: cx + a on the up-count, its mirror around the top on the
+         * down-count */
+        write_regs((uint32_t)cc[PH_U], (uint32_t)cc[PH_V], (uint32_t)cc[PH_W],
+                   (uint32_t)(cx + a - (int32_t)SHUNT_SAMPLE_TICKS + TIM2_SKEW_TICKS),
+                   (uint32_t)(2 * (int32_t)PWM_PERIOD_TICKS - cx - a - (int32_t)SHUNT_SAMPLE_TICKS
+                              + TIM2_SKEW_TICKS + SHUNT_DOWN_SKEW_TICKS));
+    }
 
     /* voltage really applied (observer input): Clarke of the compare values */
     {
@@ -562,8 +614,6 @@ RAMFUNC static void modulate(uint16_t theta, sample_desc_t *d)
         d->va_mv = (int16_t)foc_clamp((ta * kv) >> 12, -32767, 32767);
         d->vb_mv = (int16_t)foc_clamp((tb * kv) >> 12, -32767, 32767);
     }
-    d->ph_max = hi;
-    d->ph_min = lo;
     d->valid  = valid;
     d->bridge = 1;
     if (!valid) m.sample_invalid++;
@@ -591,7 +641,7 @@ RAMFUNC static void control(uint16_t raw_a, uint16_t raw_b, uint8_t both_ok)
             volatile int16_t *h = foc_hist[foc_hist_n % FOC_HIST_LEN];
             h[0] = (int16_t)foc_clamp(raw_to_ma(raw_a), -32767, 32767);
             h[1] = (int16_t)foc_clamp(raw_to_ma(raw_b), -32767, 32767);
-            h[2] = (int16_t)(d->ph_max | (d->ph_min << 2) | (d->valid ? 0x10 : 0)
+            h[2] = (int16_t)(d->ph | (d->neg << 2) | (d->valid ? 0x10 : 0)
                              | (both_ok ? 0x20 : 0) | ((m.tick & 1U) ? 0x40 : 0));
             h[3] = (int16_t)foc_clamp(m.id, -32767, 32767);
             h[4] = (int16_t)foc_clamp(m.iq, -32767, 32767);
@@ -602,28 +652,56 @@ RAMFUNC static void control(uint16_t raw_a, uint16_t raw_b, uint8_t both_ok)
         }
         if (both_ok && d->valid)
         {
+            /* same vector read on the up-count (injected group) and on the
+             * down-count (regular group): their mean is the current at the
+             * top of the period, free of the PWM ripple */
             int32_t ia_ma = raw_to_ma(raw_a);
             int32_t ib_ma = raw_to_ma(raw_b);
-            uint8_t mid   = (uint8_t)(3U - d->ph_max - d->ph_min);
+            int32_t i     = (ia_ma + ib_ma) >> 1;
+            int32_t ud    = foc_abs(ia_ma - ib_ma);
 
+            if (d->neg) i = -i;
             m.i_a_ma = ia_ma;
             m.i_b_ma = ib_ma;
-            m.i_ph[d->ph_max] = ia_ma;
-            m.i_ph[d->ph_min] = -ib_ma;
-            m.i_ph[mid]       = ib_ma - ia_ma;
+            if (ud > m.ud_max) m.ud_max = ud;
+            m.i_ph[d->ph] = i;
+            m.i_meas      = foc_clamp(i, -I_CLAMP_MA, I_CLAMP_MA);
+            if (m.samp_ph != SAMP_PH_NONE && m.samp_ph != d->ph)
+            {
+                /* the other measured phase is one period old, the third one
+                 * is the negated sum */
+                m.i_ph[3U - d->ph - m.samp_ph] = -(i + m.i_ph[m.samp_ph]);
+            }
+            m.samp_ph  = d->ph;
             m.miss_run = 0;
             m.cur_ok   = 1;
+            if (m.state == FOC_ALIGN)
+            {
+                uint8_t k = (uint8_t)((m.tick & 1U) << 1);
+                uint8_t f = (uint8_t)(d->ph | (d->neg << 2));
 
+                m.al_ud[k]      += ia_ma;
+                m.al_ud[k + 1U] += ib_ma;
+                if (k) m.al_ph_o = f; else m.al_ph_e = f;
+            }
+
+            /* One phase is read per period: a phase that is too high shows
+             * every other period at worst. The count therefore goes up by 2
+             * on a high sample and down by 1 on a normal one, instead of
+             * being cleared: I_SW_FAULT_SAMPLES high samples in a row trip
+             * as before, one phase high out of two trips a few periods
+             * later. */
             if (foc_abs(ia_ma) > I_TRIP_MA || foc_abs(ib_ma) > I_TRIP_MA)
             {
-                if (++m.oc_count >= I_SW_FAULT_SAMPLES)
+                m.oc_count = (uint8_t)(m.oc_count + 2U);
+                if (m.oc_count >= 2U * I_SW_FAULT_SAMPLES)
                 {
                     enter_fault(FOC_FAULT_SW_OVERCURRENT);
                 }
             }
-            else
+            else if (m.oc_count)
             {
-                m.oc_count = 0;
+                m.oc_count--;
             }
         }
         else if (!both_ok)
@@ -647,6 +725,7 @@ RAMFUNC static void control(uint16_t raw_a, uint16_t raw_b, uint8_t both_ok)
     else
     {
         m.i_ph[0] = m.i_ph[1] = m.i_ph[2] = 0;
+        m.samp_ph = SAMP_PH_NONE;
         m.i_a_ma  = raw_to_ma(raw_a);
         m.i_b_ma  = raw_to_ma(raw_b);
         m.sag_count = 0;
@@ -730,7 +809,13 @@ RAMFUNC static void control(uint16_t raw_a, uint16_t raw_b, uint8_t both_ok)
             m.vbus_start_mv = m.vbus_mv;
             m.ovs_ticks     = 0;
             m.al_sweep_q16  = 0x40000000UL;
+            m.ud_max        = 0;
+            m.mod_ph        = SAMP_PH_NONE;
             m.pat[0] = m.pat[1] = m.pat[2] = 0;
+            m.id            = 0;                /* d/q estimate: built up from the first samples */
+            m.iq            = 0;
+            m.id_filt_x16   = 0;                /* else the filtered trip would see the last run */
+            m.iq_filt_x16   = 0;
             m.id_prev       = 0;
             m.iq_prev       = 0;
 #if FOC_PROBE_ALIGN_MV
@@ -784,6 +869,7 @@ RAMFUNC static void control(uint16_t raw_a, uint16_t raw_b, uint8_t both_ok)
         if (m.state_ticks + 1024U == MS_TO_TICKS(START_ALIGN_MS))
         {
             m.al_sum[0] = m.al_sum[1] = m.al_sum[2] = 0;
+            m.al_ud[0] = m.al_ud[1] = m.al_ud[2] = m.al_ud[3] = 0;
         }
         if (m.state_ticks == ALIGN_SWEEP_TICKS)
         {
@@ -816,6 +902,10 @@ RAMFUNC static void control(uint16_t raw_a, uint16_t raw_b, uint8_t both_ok)
             m.al_iv = (int16_t)(m.al_sum[1] >> 10);
             m.al_iw = (int16_t)(m.al_sum[2] >> 10);
             m.al_vd = (int16_t)m.vd;
+            m.al_up_e = (int16_t)(m.al_ud[0] >> 9);
+            m.al_dn_e = (int16_t)(m.al_ud[1] >> 9);
+            m.al_up_o = (int16_t)(m.al_ud[2] >> 9);
+            m.al_dn_o = (int16_t)(m.al_ud[3] >> 9);
             {
                 uint8_t r, c;
                 for (r = 0; r < FOC_RAMPLOG_LEN; r++)
@@ -840,7 +930,7 @@ RAMFUNC static void control(uint16_t raw_a, uint16_t raw_b, uint8_t both_ok)
         }
         m.theta_ol_acc += (uint32_t)m.omega_ol_q16;
         theta    = (uint16_t)(m.theta_ol_acc >> 16);
-        adv_i    = ((m.omega_ol_q16 >> 4) * FOC_ANGLE_ADV_Q2) >> 14;
+        adv_i    = ((m.omega_ol_q16 >> 4) * FOC_ANGLE_ADV_I_Q2) >> 14;
         m.id_ref = START_I_MA;
         m.iq_ref = 0;
 
@@ -916,7 +1006,7 @@ RAMFUNC static void control(uint16_t raw_a, uint16_t raw_b, uint8_t both_ok)
         int32_t adv = ((m.omega_q16 >> 4) * FOC_ANGLE_ADV_Q2) >> 14;
 
         theta    = (uint16_t)(m.theta_hat + adv);
-        adv_i    = adv;
+        adv_i    = ((m.omega_q16 >> 4) * FOC_ANGLE_ADV_I_Q2) >> 14;
         m.id_ref = 0;
 
         /* governor, phase-current fold-back: slow, down to zero */
@@ -1080,19 +1170,38 @@ RAMFUNC static void control(uint16_t raw_a, uint16_t raw_b, uint8_t both_ok)
 
     /* ---- Park, regulators, modulation ---- */
     {
-        /* the currents were sampled FOC_ANGLE_ADV_Q2 / 4 periods before the
-         * middle of the period being computed: they are turned into d/q with
-         * the angle the frame had then, the voltage goes out with theta.
-         * With theta for both, the measured vector is turned by the advance
-         * (44 degrees at 65 000 eRPM) and the two regulators fight. */
-        uint16_t theta_i = (uint16_t)(theta - adv_i);
-        int32_t s = foc_sin(theta_i), c = foc_cos(theta_i);
-        int32_t ia = m.ia >> 1, ib = m.ib >> 1;
-        m.id = (ia * c + ib * s) >> 14;
-        m.iq = (ib * c - ia * s) >> 14;
+        /* Each period brings ONE phase current, taken at the top of the
+         * previous period, FOC_ANGLE_ADV_I_Q2 / 4 periods before the middle
+         * of the one being computed. The d/q estimate is corrected along the
+         * axis of that phase, seen from the frame at that instant:
+         *   i_ph = id cos(theta_m - ph 120) - iq sin(theta_m - ph 120)
+         * Two consecutive periods read different phases, so the estimate
+         * closes in by half the error per period, and a constant d/q
+         * current is exact at any speed. (A Clarke of two phase currents
+         * taken one period apart is 6 % off at 30 000 eRPM and 25 % at
+         * 120 000; and with theta instead of the sampling angle the measured
+         * vector is turned by the advance, 44 degrees at 65 000 eRPM, and
+         * the two regulators fight.) Without a fresh sample the estimate is
+         * held. */
+        if (m.cur_ok)
+        {
+            uint16_t th_p = (uint16_t)(theta - adv_i - (int32_t)d->ph * 21845);
+            int32_t  s = foc_sin(th_p), c = foc_cos(th_p);
+            int32_t  e = m.i_meas - (((m.id >> 1) * c - (m.iq >> 1) * s) >> 14);
+
+            e    = foc_clamp(e, -I_CLAMP_MA, I_CLAMP_MA);
+            m.id = foc_clamp(m.id + (((e >> 1) * c) >> 14), -I_CLAMP_MA, I_CLAMP_MA);
+            m.iq = foc_clamp(m.iq - (((e >> 1) * s) >> 14), -I_CLAMP_MA, I_CLAMP_MA);
+        }
     }
     m.id_filt_x16 += m.id - (m.id_filt_x16 >> I_FILTER_SHIFT);
     m.iq_filt_x16 += m.iq - (m.iq_filt_x16 >> I_FILTER_SHIFT);
+    if (foc_abs(m.id_filt_x16 >> I_FILTER_SHIFT) > I_FILT_TRIP_MA
+        || foc_abs(m.iq_filt_x16 >> I_FILTER_SHIFT) > I_FILT_TRIP_MA)
+    {
+        enter_fault(FOC_FAULT_SW_OVERCURRENT);
+        return;
+    }
 
     vlim = ((int32_t)m.vbus_mv * V_LIM_Q16) >> 16;
 #if FOC_PROBE_ALIGN_MV
@@ -1112,9 +1221,9 @@ RAMFUNC static void control(uint16_t raw_a, uint16_t raw_b, uint8_t both_ok)
     else
 #endif
     {
-        /* mean of two periods: the pattern ripple reaches the samples with
-         * opposite signs on even and odd periods (about +/- 2 A on an 8 uH
-         * motor), the mean removes that 10 kHz component from the loop */
+        /* mean of two periods: what is left of the pattern ripple reaches
+         * the estimate with opposite signs on even and odd periods, the
+         * mean keeps that 10 kHz component out of the loop */
         int32_t id_avg = (m.id + m.id_prev) >> 1;
         int32_t iq_avg = (m.iq + m.iq_prev) >> 1;
         m.vd = pi_step(&m.pi_d, m.id_ref - id_avg, (vlim * VD_LIM_SHIFT_NUM) >> 3);
@@ -1368,8 +1477,8 @@ static void tim2_init(void)
     TIM_SelectInputTrigger(TIM2, TIM_TS_ITR0);
     TIM_SelectSlaveMode(TIM2, TIM_SlaveMode_Reset);
 
-    /* CH1: ADC regular trigger (sample B), CH3: ADC injected trigger
-     * (sample A, Vbus, NTC). The compare event only reaches the ADC trigger
+    /* CH1: ADC regular trigger (shunt on the down-count), CH3: ADC injected
+     * trigger (shunt on the up-count, Vbus, NTC). The compare event only reaches the ADC trigger
      * input when the channel output is enabled (CCxE = 1, as on the STM32F1
      * timers this one is modelled on). No pin is in alternate-function mode
      * for TIM2, so nothing is driven outside the chip.
@@ -1401,17 +1510,17 @@ static void adc_init(void)
     a.ADC_Mode               = ADC_Mode_Independent;
     a.ADC_ScanConvMode       = ENABLE;
     a.ADC_ContinuousConvMode = DISABLE;
-    a.ADC_ExternalTrigConv   = ADC_ExternalTrigConv_T2_CC1;   /* sample B */
+    a.ADC_ExternalTrigConv   = ADC_ExternalTrigConv_T2_CC1;   /* shunt on the down-count */
     a.ADC_DataAlign          = ADC_DataAlign_Right;
     a.ADC_NbrOfChannel       = 1;
     ADC_Init(ADC1, &a);
 
-    /* regular group: shunt in the two-high-sides vector */
+    /* regular group: the shunt alone */
     ADC_RegularChannelConfig(ADC1, BOARD_SHUNT_ADC_CH, 1, ADC_SHUNT_SAMPLE);
     ADC_ExternalTrigConvCmd(ADC1, ENABLE);
 
-    /* injected group, TIM2 CC3 in the one-high-side vector:
-     *   1: shunt (sample A)   2: bus voltage   3: NTC
+    /* injected group, TIM2 CC3:
+     *   1: shunt (up-count)   2: bus voltage   3: NTC
      * sample times are per channel and must be set for every channel used */
     ADC_InjectedSequencerLengthConfig(ADC1, 3);
     ADC_InjectedChannelConfig(ADC1, BOARD_SHUNT_ADC_CH, 1, ADC_SHUNT_SAMPLE);
