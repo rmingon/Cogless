@@ -102,8 +102,10 @@
 #define HS_CHECK_ENTRY_B         5U
 
 /* TEST_AUTORUN 1: no RC input. Arms by itself after TEST_AUTORUN_DELAY_MS
- * and plays the throttle staircase below (level_log[] per level). */
-#define TEST_AUTORUN             1
+ * and plays the throttle staircase below (level_log[] per level), or the
+ * LONG_TEST run. LOAD_TEST and LONG_TEST only act through it. Keep 0 in a
+ * committed build: the motor must never run without a throttle source. */
+#define TEST_AUTORUN             0
 #define TEST_AUTORUN_DELAY_MS    3000U
 #define TEST_AUTORUN_THROTTLE    50U
 #define TEST_AUTORUN_RAMP_MS     3000U
@@ -135,6 +137,13 @@
 #define LONG_TEST_SAMPLES        20U      /* one every 30 s */
 #define TEST_MOTOR_POLE_PAIRS    7U       /* rpm = erpm / pole pairs */
 #define TEST_AUTORUN_OFF_MS      3000U
+/* motor_trace[] entries (16 B each). The autorun logs take RAM, so a test
+ * build keeps the last 64 commutations instead of 96. */
+#if TEST_AUTORUN
+#define MOTOR_TRACE_LEN          64
+#else
+#define MOTOR_TRACE_LEN          96
+#endif
 
 /* -------------------------------------------------------------- startup */
 /* defaults until an auto-tune result is in flash (motor_tune.c) */
@@ -231,6 +240,27 @@
  * 0 = the step keeps its nominal length (period minus advance) */
 #define ZC_EARLY_AT_DETECT       1
 
+/* Dual-sample zero-crossing detection (closed loop only, needs
+ * BEMF_SAMPLE_OFFTIME 1). Each PWM period gives two samples of the floating
+ * phase half a period apart: OFF time (top, 1.5 x BEMF against ground) and
+ * ON time (injected rank 2 near the bottom, 1.5 x BEMF against Vbus/2).
+ * Both feed the detector in time order, the crossing instant is interpolated
+ * between the last sample before it and the first one after it, and the
+ * commutation is rounded to the nearest control tick. Active while the duty
+ * keeps the ON sample inside the high-side pulse; below that, the OFF-only
+ * detector runs as before. 0 = OFF-only detector everywhere. */
+#define ZC_DUAL_SAMPLE           1
+#define ZC_ON_MIN_DUTY           ZC_FALL_GATE_MIN_DUTY  /* PWM ticks, see above */
+#define ZC_ON_HYST_LSB           6     /* ON sample: hysteresis around Vbus/2 */
+#define ZC_ON_RAIL_MARGIN_LSB    100   /* ON sample this close to a rail: clamped, ignored */
+/* first usable sample after a commutation, 1/16 tick: 12 lets the ON sample
+ * 0.75 tick after the commutation in (a clamped one is rejected anyway) */
+#define ZC_BLANK_MIN_X16         12U
+/* shortest step while the dual detector runs: 8 samples per step.
+ * 32 kHz: ~80 000 eRPM, 48 kHz: ~120 000 eRPM */
+#define ZC_PERIOD_MIN_DUAL_TICKS 4U
+#define GOV_PERIOD_DUAL_X16      ((ZC_PERIOD_MIN_DUAL_TICKS + 1U) << 4)
+
 /* duty slew: one duty tick every N control ticks */
 #define DUTY_SLEW_UP_TICKS       32U   /* default, replaced by the auto-tune */
 #define DUTY_SLEW_DOWN_TICKS     1U
@@ -268,6 +298,22 @@
 
 #if I_PEAK_MA >= I_SW_FAULT_MA
 #error "I_PEAK_MA must be below I_SW_FAULT_MA"
+#endif
+
+#if ZC_DUAL_SAMPLE && !BEMF_SAMPLE_OFFTIME
+#error "ZC_DUAL_SAMPLE needs BEMF_SAMPLE_OFFTIME 1 (the OFF-time sample)"
+#endif
+#if ZC_DUAL_SAMPLE && (ZC_PERIOD_MIN_DUAL_TICKS > ZC_PERIOD_MIN_TICKS)
+#error "ZC_PERIOD_MIN_DUAL_TICKS must not exceed ZC_PERIOD_MIN_TICKS"
+#endif
+
+#if TEST_AUTORUN || MOTOR_TEST_OPEN_LOOP || DRIVER_PIN_TEST
+#warning "test build (TEST_AUTORUN / MOTOR_TEST_OPEN_LOOP / DRIVER_PIN_TEST): current-limited supply only, never on a battery"
+#endif
+/* the CMP2 break is the only protection that acts without software: a 1503
+ * burned on 2026-09-30 while it was off */
+#if !HW_OC_BREAK_ENABLE
+#error "HW_OC_BREAK_ENABLE must stay 1"
 #endif
 
 #endif /* MOTOR_CONFIG_H */

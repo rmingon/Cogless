@@ -92,6 +92,7 @@ LED: fast blinking during the tune, three long blinks when done. If the tune fai
 - **Never disable the CMP2 break.** Its trips were real current; a 1503 burned while it was off.
 - **The ADC sample time is per channel.** U and V BEMF channels left at reset kept ~9 % of the previous conversion (160 LSB on a phase at 0 V). Every channel is now set explicitly, and the ADC leaves low-power mode.
 - **The BEMF is read in the PWM OFF time** (TIM1 update at the top of the count). The two driven phases are at 0 V, so there is no neutral to estimate.
+- **Dual-sample detection in closed loop** (`ZC_DUAL_SAMPLE 1`, not yet run on the board). From `ZC_ON_MIN_DUTY` (100 PWM ticks) up, the ON-time sample (injected rank 2, 1.5 x BEMF against Vbus/2) is fed to the detector after the OFF-time one, so the floating phase is seen twice per PWM period. The crossing instant is interpolated between the samples around it, the commutation is rounded to the nearest tick, and the shortest step drops from 6 to 4 ticks. A falling step only trusts its OFF samples once an ON sample has left the 0 V rail (end of demagnetisation). `zc_src[]` counts the crossings by source: OFF sample, ON sample, OFF-only detector, interpolated. A host model of the real code puts the commutation within a few degrees of the ideal down to 5 ticks per step and about 11 degrees at 4. Set `ZC_DUAL_SAMPLE 0` to go back to the OFF-only detector.
 - **Unloaded open loop leaves the rotor ahead of the commutation.** The zero crossing happens before the step starts, so an "already crossed" first sample is accepted at the end of the ramp, with the closed-loop acceleration limited per step.
 
 ## Bring-up switches (`motor_config.h`)
@@ -101,11 +102,11 @@ LED: fast blinking during the tune, three long blinks when done. If the tune fai
 | `TEST_AUTORUN 1` | runs without RC: arm, 10 s ON, 3 s OFF, forever. Set to 0 for RC control |
 | `MOTOR_TEST_OPEN_LOOP 1` | forced six-step only, no sensorless hand-off |
 | `DRIVER_PIN_TEST 1..6` | static probes of the gate driver, the PGA path and each phase; 0 for normal firmware |
-| `motor_trace[]` | last 96 commutations: period, duty, current, zero-crossing position, BEMF extremes, faults |
+| `motor_trace[]` | last 96 commutations (64 in a `TEST_AUTORUN` build): period, duty, current, zero-crossing position, BEMF extremes, faults |
 
 ## Limits of this version
 
-- Zero crossings are sampled once per PWM period and the step is capped at 6 ticks, so the electrical speed is limited to about 80 000 eRPM at 48 kHz (about 11 400 rpm on a 14-pole motor). A proportional duty cap holds the speed just under that ceiling. At 48 kHz the OFF-time sample limits the duty to about 83 %.
+- The step is capped at 4 ticks with the dual-sample detector (6 below `ZC_ON_MIN_DUTY` or with `ZC_DUAL_SAMPLE 0`), so the electrical speed is limited to about 80 000 eRPM at 32 kHz and 120 000 eRPM at 48 kHz (about 17 000 rpm on a 14-pole motor). A proportional duty cap holds the speed just under that ceiling. The commutation still happens on a control tick, so at the ceiling its timing moves by up to half a tick (7.5 degrees). At 48 kHz the OFF-time sample limits the duty to about 83 %.
 - Servo PWM input only. DShot and the analog encoder input on PA1 are not implemented.
 - No FOC yet: this is the six-step baseline to validate the hardware.
 

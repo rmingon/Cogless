@@ -19,6 +19,7 @@
 #define MOTOR_H
 
 #include <stdint.h>
+#include "motor_config.h"   /* MOTOR_TRACE_LEN */
 
 typedef enum
 {
@@ -79,7 +80,6 @@ typedef struct
     int16_t  bmax;
     uint8_t  zc_at;
 } motor_trace_t;
-#define MOTOR_TRACE_LEN 96
 uint16_t      motor_trace_count(void);
 /* copy entry number n (0 = first since motor_start); returns 0 if overwritten */
 uint8_t       motor_trace_get(uint16_t n, motor_trace_t *out);

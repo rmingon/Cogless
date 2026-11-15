@@ -291,5 +291,10 @@
 #if TEST_AUTORUN || FOC_PROBE_ALIGN_MV
 #warning "test build (TEST_AUTORUN / FOC_PROBE_ALIGN_MV): current-limited supply only, never on a battery"
 #endif
+/* the CMP2 break is the only protection that acts without software: a 1503
+ * burned on 2026-09-30 while it was off */
+#if !HW_OC_BREAK_ENABLE
+#error "HW_OC_BREAK_ENABLE must stay 1"
+#endif
 
 #endif /* FOC_CONFIG_H */

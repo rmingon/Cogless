@@ -131,7 +131,13 @@ handle_reset:
 	la gp, __global_pointer$
 .option pop
 1:
+/* norelax: the linker may turn this into a gp-relative load, then shrink
+ * .data during relaxation, which moves gp and leaves _eusrstack out of the
+ * +-2 KB reach ("relocation truncated to fit: R_RISCV_GPREL_I") */
+.option push
+.option norelax
 	la sp, _eusrstack
+.option pop
 2:
 /* Load data section from flash to RAM */
 	la a0, _data_lma

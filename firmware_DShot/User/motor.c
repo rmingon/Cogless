@@ -127,7 +127,15 @@ typedef struct
     uint8_t  zc_found;
     uint8_t  zc_armed;        /* sample seen on the "wrong" side first    */
     uint8_t  zc_first;        /* next ZC check is the first after blanking */
+    uint32_t zc_lag16;        /* last crossing: 1/16 ticks before the ON sample of its detection tick */
+#if ZC_DUAL_SAMPLE
+    uint32_t zc_t16;          /* crossing instant in the step, 1/16 tick (dual detector) */
+    uint32_t zc_ref_t16;      /* last sample on the near side: time in the step, 1/16 tick */
+    uint16_t zc_ref_mag;      /* its distance to the crossing, LSB (ZC_MAG_UNKNOWN: clamped) */
+    uint8_t  zc_demag_done;   /* an ON sample of this step was off the demagnetisation rail */
+#endif
     volatile uint16_t bemf_off; /* floating phase sampled mid OFF time (raw LSB) */
+    volatile uint8_t  bemf_off_new; /* set by the OFF-time interrupt, cleared by the loop */
     volatile uint16_t bemf_on;  /* floating phase sampled in the high-side pulse (raw LSB) */
     volatile uint8_t  bemf_ch_ok; /* regular group points at a BEMF channel (a step is applied) */
     uint16_t ntc_last;
@@ -187,7 +195,19 @@ typedef struct
 } zc_stat_t;
 volatile zc_stat_t zc_stat[6];
 
-RAMFUNC static void trace_add(uint8_t tag)
+#if ZC_DUAL_SAMPLE
+#define ZC_MAG_UNKNOWN 0xFFFFU
+/* Closed-loop crossings by source (debugger): [0] on an OFF sample, [1] on
+ * an ON sample, [2] OFF-only detector (duty below ZC_ON_MIN_DUTY),
+ * [3] of [0] + [1], instant interpolated between two linear samples
+ * (the others take the middle of the interval). */
+volatile uint16_t zc_src[4];
+#endif
+
+/* Runs from flash: it is called once per step during the open-loop ramp
+ * and on a fault (in closed loop only with TRACE_IN_RUN), and the RAM left
+ * by the dual-sample detector does not hold it any more. */
+static void trace_add(uint8_t tag)
 {
     volatile trace_t *t = &motor_trace[motor_trace_i];
     motor_trace_n++;
@@ -315,6 +335,10 @@ RAMFUNC static inline void commutate_to(uint8_t step)
     m.zc_found   = 0;
     m.zc_armed   = 0;
     m.zc_first   = 1;
+#if ZC_DUAL_SAMPLE
+    m.zc_ref_mag    = ZC_MAG_UNKNOWN;
+    m.zc_demag_done = 0;
+#endif
 }
 
 RAMFUNC static inline void next_step(void)
@@ -329,10 +353,12 @@ RAMFUNC static void enter_fault(motor_fault_t f)
     m.fault_i_raw = m.i_raw;
     m.fault_state = (uint8_t)m.state;
     m.fault_duty  = m.duty;
-    trace_add((uint8_t)(0x80U | (uint8_t)f));
     m.debug_hold = 0;
     outputs_disable();
     apply_regs(&regs_off);
+    /* bridge off first, then the trace (it reads the state and the duty,
+     * which are still those of the fault) */
+    trace_add((uint8_t)(0x80U | (uint8_t)f));
     m.duty = 0;
     m.duty_target = 0;
     set_duty_regs(0);
@@ -469,6 +495,133 @@ RAMFUNC static inline uint8_t zc_detect(uint16_t bemf, uint8_t allow_early)
 }
 #endif
 
+#if ZC_DUAL_SAMPLE
+/* floor(16 a / d) for 0 <= a, 0 < d: four steps of restoring division, the
+ * core has no divider */
+RAMFUNC static inline uint32_t frac16(uint32_t a, uint32_t d)
+{
+    uint32_t q = 0;
+    uint8_t  i;
+
+    if (a >= d) return 16U;
+    for (i = 0; i < 4U; i++)
+    {
+        a <<= 1;
+        q <<= 1;
+        if (a >= d)
+        {
+            a -= d;
+            q |= 1U;
+        }
+    }
+    return q;
+}
+
+/*
+ * Dual detector, one sample at a time in time order.
+ *  side:  -1 near side (before the crossing), +1 far side, 0 inside the band
+ *  s:     signed distance to the crossing, far side positive, raw LSB
+ *  lin:   1 when s is a real distance, 0 when a diode clamps it (sign only)
+ *  t16:   sample instant in the step, 1/16 tick
+ * Returns 1 for a crossing seen happening (m.zc_t16 interpolated between the
+ * last near-side sample and this one), 2 for the far side reached without a
+ * near-side sample in this step ("already crossed", m.zc_t16 = t16), else 0.
+ */
+RAMFUNC static uint8_t zc_feed(int8_t side, int32_t s, uint8_t lin, uint32_t t16, uint8_t allow)
+{
+    if (side < 0)
+    {
+        m.zc_armed = 1;
+    }
+    /* reference for the interpolation: the latest sample still on the near
+     * side, a linear one inside the band included (closer to the crossing) */
+    if (side < 0 || (side == 0 && m.zc_armed && lin && s <= 0))
+    {
+        m.zc_ref_t16 = t16;
+        m.zc_ref_mag = lin ? (uint16_t)((-s > 0xFFFE) ? 0xFFFE : -s) : ZC_MAG_UNKNOWN;
+        return 0;
+    }
+    if (side > 0)
+    {
+        if (m.zc_armed)
+        {
+            uint32_t f = 8U;               /* a clamped sample: middle of the interval */
+            if (lin && m.zc_ref_mag != ZC_MAG_UNKNOWN)
+            {
+                f = frac16(m.zc_ref_mag, (uint32_t)m.zc_ref_mag + (uint32_t)s);
+                zc_src[3]++;
+            }
+            m.zc_t16 = m.zc_ref_t16 + (((t16 - m.zc_ref_t16) * f) >> 4);
+            return 1U;
+        }
+        if (allow)
+        {
+            m.zc_t16 = t16;
+            return 2U;
+        }
+    }
+    return 0;
+}
+
+/* OFF-time sample (top of the count): 1.5 x BEMF against ground, the
+ * negative half clamped to ~0 by the low-side body diode */
+RAMFUNC static uint8_t zc_feed_off(uint16_t v, uint8_t rising, uint32_t t16, uint8_t allow)
+{
+    int8_t side = 0;
+
+    /* clamped to Vbus through the high-side diode: rising-step demagnetisation */
+    if ((uint32_t)v + ZC_OFF_RAIL_MARGIN_LSB >= m.vbus_raw)
+    {
+        return 0;
+    }
+    if (rising)
+    {
+        if (v <= ZC_OFF_LOW_LSB)       side = -1;
+        else if (v >= ZC_OFF_HIGH_LSB) side = 1;
+        return zc_feed(side, (int32_t)v, (uint8_t)(v > ZC_OFF_LOW_LSB), t16, (uint8_t)(allow & 1U));
+    }
+    /* falling step: a demagnetising phase reads 0 V as well, wait until an ON
+     * sample has left the 0 V rail */
+    if (!m.zc_demag_done)
+    {
+        return 0;
+    }
+    if (v >= ZC_OFF_HIGH_LSB)      side = -1;
+    else if (v <= ZC_OFF_LOW_LSB)  side = 1;
+    return zc_feed(side, -(int32_t)v, (uint8_t)(v > ZC_OFF_LOW_LSB), t16, (uint8_t)(allow & 2U));
+}
+
+/* ON-time sample (injected rank 2, inside the high-side pulse): 1.5 x BEMF
+ * against Vbus/2, linear on both sides. Demagnetisation (phase held at the
+ * rail it was driven from) is tracked by the caller in m.zc_demag_done. */
+RAMFUNC static uint8_t zc_feed_on(uint16_t v, uint8_t rising, uint32_t t16, uint8_t allow)
+{
+    int32_t ref = (int32_t)(m.vbus_filt_x16 >> (4 + 1));
+    int32_t s;
+    int8_t  side = 0;
+
+    if (!m.zc_demag_done
+        || v <= ZC_ON_RAIL_MARGIN_LSB || (uint32_t)v + ZC_ON_RAIL_MARGIN_LSB >= m.vbus_raw)
+    {
+        return 0;                          /* at a rail: no crossing there */
+    }
+    s = rising ? ((int32_t)v - ref) : (ref - (int32_t)v);
+    if (s < -ZC_ON_HYST_LSB)      side = -1;
+    else if (s > ZC_ON_HYST_LSB)  side = 1;
+    return zc_feed(side, s, 1U, t16, (uint8_t)(allow & (rising ? 1U : 2U)));
+}
+
+/* control tick of the commutation: half a period minus the advance after a
+ * crossing lag16 / 16 ticks before this tick's ON sample, rounded to the
+ * nearest tick, the next one at the earliest */
+RAMFUNC static inline uint32_t commutate_after(uint32_t lag16)
+{
+    int32_t d16 = (int32_t)(m.zc_period_x16 >> 1) - (int32_t)(m.zc_period_x16 >> ZC_ADVANCE_SHIFT)
+                  - (int32_t)lag16;
+    return m.step_ticks + ((d16 > 8) ? (((uint32_t)d16 + 8U) >> 4) : 1U);
+}
+#endif
+
 /* "already crossed" mask for zc_detect: rising steps always, falling steps
  * once demagnetisation cannot pass for a crossing */
 /* end of a closed-loop step: full trace entry only with TRACE_IN_RUN (it
@@ -589,6 +742,9 @@ void TIM1_BRK_IRQHandler(void) __attribute__((interrupt("WCH-Interrupt-fast")));
 RAMFUNC static void control_loop(void)
 {
     uint16_t bemf, iraw, vb;
+#if ZC_DUAL_SAMPLE
+    uint8_t  off_new;
+#endif
 
     m.loop_alive = 1;
     iraw = (uint16_t)ADC1->IDATAR1;       /* rank 1: shunt, closest to the trigger */
@@ -708,6 +864,10 @@ RAMFUNC static void control_loop(void)
 #if BEMF_SAMPLE_OFFTIME
     bemf = m.bemf_off;                     /* detector input: OFF-time sample */
 #endif
+#if ZC_DUAL_SAMPLE
+    off_new = m.bemf_off_new;              /* taken at the last top, not a stale copy */
+    m.bemf_off_new = 0;
+#endif
 
     /* ---- state machine ---- */
     m.state_ticks++;
@@ -734,6 +894,7 @@ RAMFUNC static void control_loop(void)
         {
             m.zc_period     = US_TO_TICKS(START_STEP_US);
             m.zc_period_x16 = m.zc_period << 4;
+            m.zc_lag16      = 0;
             m.zc_ticks      = 0;
             m.zc_missed     = 0;
             m.cap_duty      = 0;
@@ -834,6 +995,7 @@ RAMFUNC static void control_loop(void)
                 m.commutate_at = m.step_ticks + (m.zc_period / 2U) - (m.zc_period >> ZC_ADVANCE_SHIFT);
                 m.state_ticks  = 0;
                 m.zc_period_x16 = m.zc_period << 4;
+                m.zc_lag16     = 0;
                 m.zc_missed    = 0;
                 m.cap_duty     = 0;
                 m.speed_capped = 0;
@@ -857,21 +1019,72 @@ RAMFUNC static void control_loop(void)
 
     case MOTOR_RUN:
     {
+        uint32_t pmin = ZC_PERIOD_MIN_TICKS;
+#if ZC_DUAL_SAMPLE
+        /* the ON sample (~70 ticks after the bottom) lies inside the pulse
+         * applied this period: m.duty is still the value written by the
+         * previous tick */
+        uint8_t  gov_dual = (uint8_t)(m.duty >= ZC_ON_MIN_DUTY);
+        uint8_t  dual     = (uint8_t)(gov_dual && !m.sample_late);
+        if (gov_dual) pmin = ZC_PERIOD_MIN_DUAL_TICKS;
+#endif
         m.step_ticks++;
         m.zc_ticks++;
         if (!m.zc_found)
         {
-            uint8_t zr = 0;
+            uint8_t  zr    = 0;
+            uint32_t lag16 = 0;            /* crossing, 1/16 ticks before this tick's ON sample */
+#if ZC_DUAL_SAMPLE
+            if (dual)
+            {
+                /* samples of this tick: OFF at step_ticks - 1/2 (last top),
+                 * ON at step_ticks (this bottom); both belong to this step,
+                 * the commutation was applied right after the previous bottom */
+                uint8_t  rising = (uint8_t)((m.step & 1U) ^ m.reverse);
+                uint8_t  allow  = early_mask(m.zc_period);
+                uint32_t t_on   = m.step_ticks << 4;
+                uint32_t b16    = m.zc_period_x16 / ZC_BLANK_DIV;
+                uint16_t von    = m.bemf_on;
+
+                if (b16 < ZC_BLANK_MIN_X16) b16 = ZC_BLANK_MIN_X16;
+                if (off_new && t_on - 8U > b16)
+                {
+                    zr = zc_feed_off(bemf, rising, t_on - 8U, allow);
+                    if (zr) zc_src[0]++;
+                }
+                /* after the OFF sample, which is older: demagnetisation ends
+                 * when the ON sample leaves the rail the phase was driven
+                 * from (Vbus on a rising step, 0 V on a falling one) */
+                if (rising ? ((uint32_t)von + ZC_ON_RAIL_MARGIN_LSB < m.vbus_raw)
+                           : (von > ZC_ON_RAIL_MARGIN_LSB))
+                {
+                    m.zc_demag_done = 1;
+                }
+                if (!zr && t_on > b16)
+                {
+                    zr = zc_feed_on(von, rising, t_on, allow);
+                    if (zr) zc_src[1]++;
+                }
+                if (zr) lag16 = t_on - m.zc_t16;
+            }
+            else
+#endif
             if (m.step_ticks > blank_ticks(m.zc_period))
             {
                 zr = zc_detect(bemf, early_mask(m.zc_period));
+#if ZC_DUAL_SAMPLE
+                if (zr) zc_src[2]++;
+#endif
             }
             if (zr)
             {
                 /* new period from crossing to crossing, change limited per
                  * step; after a direct start the first crossing keeps the
-                 * blind period (zc_ticks spans the whole blind start) */
-                uint32_t p16 = m.start_phase ? m.zc_period_x16 : (m.zc_ticks << 4);
+                 * blind period (zc_ticks spans the whole blind start). The
+                 * lags place both crossings inside their detection ticks
+                 * (0 for the OFF-only detector). */
+                int32_t  pz  = (int32_t)(m.zc_ticks << 4) + (int32_t)m.zc_lag16 - (int32_t)lag16;
+                uint32_t p16 = m.start_phase ? m.zc_period_x16 : (uint32_t)((pz < 16) ? 16 : pz);
                 /* early crossing: the step may shorten by 1/16, a real
                  * crossing by 1/8 at low speed */
                 uint32_t lo  = m.zc_period_x16 - (m.zc_period_x16 >> ((zr == 2U) ? 4
@@ -880,11 +1093,12 @@ RAMFUNC static void control_loop(void)
                 if (p16 < lo) p16 = lo;
                 if (p16 > hi) p16 = hi;
                 m.zc_period_x16 = (m.zc_period_x16 * 3U + p16) >> 2;
-                if (m.zc_period_x16 < ((uint32_t)ZC_PERIOD_MIN_TICKS << 4))
+                if (m.zc_period_x16 < (pmin << 4))
                 {
-                    m.zc_period_x16 = (uint32_t)ZC_PERIOD_MIN_TICKS << 4;
+                    m.zc_period_x16 = pmin << 4;
                 }
                 m.zc_period    = m.zc_period_x16 >> 4;
+                m.zc_lag16     = lag16;
                 m.zc_ticks     = 0;
                 m.zc_found     = 1;
                 m.zc_missed    = 0;
@@ -896,6 +1110,9 @@ RAMFUNC static void control_loop(void)
                      * sample */
 #if ZC_EARLY_AT_DETECT
                     uint32_t ca = m.step_ticks + (m.zc_period / 2U) - (m.zc_period >> ZC_ADVANCE_SHIFT);
+#if ZC_DUAL_SAMPLE
+                    if (dual) ca = commutate_after(lag16);
+#endif
 #else
                     uint32_t ca = m.zc_period - (m.zc_period >> ZC_ADVANCE_SHIFT);
 #endif
@@ -906,6 +1123,10 @@ RAMFUNC static void control_loop(void)
                 else
                 {
                     m.commutate_at = m.step_ticks + (m.zc_period / 2U) - (m.zc_period >> ZC_ADVANCE_SHIFT);
+#if ZC_DUAL_SAMPLE
+                    /* sub-tick crossing, commutation rounded to the nearest tick */
+                    if (dual) m.commutate_at = commutate_after(lag16);
+#endif
                     m.zc_real_cnt++;
                     m.zc_kind = 0U;
                 }
@@ -947,7 +1168,12 @@ RAMFUNC static void control_loop(void)
          * band (an on/off cap swept the whole 7..8 tick band: audible surging). */
         if ((m.tick & (GOV_UPDATE_TICKS - 1U)) == 0U)
         {
-            int32_t e = (int32_t)m.zc_period_x16 - (int32_t)GOV_PERIOD_X16;  /* > 0: below the ceiling */
+            int32_t gov = (int32_t)GOV_PERIOD_X16;
+            int32_t e;
+#if ZC_DUAL_SAMPLE
+            if (gov_dual) gov = (int32_t)GOV_PERIOD_DUAL_X16;   /* 8 samples per step */
+#endif
+            e = (int32_t)m.zc_period_x16 - gov;                  /* > 0: below the ceiling */
 
             if (m.cap_duty == 0U)
             {
@@ -1160,7 +1386,8 @@ RAMFUNC void TIM1_UP_IRQHandler(void)
         }
         if (guard)
         {
-            m.bemf_off = (uint16_t)ADC1->RDATAR;
+            m.bemf_off     = (uint16_t)ADC1->RDATAR;
+            m.bemf_off_new = 1;
         }
         ADC1->STATR = (uint32_t)~(ADC_EOC | ADC_STRT);
     }
