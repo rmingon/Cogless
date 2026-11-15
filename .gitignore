@@ -1,0 +1,25 @@
+# macOS
+.DS_Store
+
+# KiCad: lock files, automatic backups, local history, caches
+*.lck
+*-backups/
+.history/
+fp-info-cache
+*.bak
+*-bak
+*~
+_autosave-*
+\#auto_saved_files\#
+hardware/production/backups/
+*.kicad_prl
+
+# Claude Code local settings
+.claude/settings.local.json
+
+# Vendor datasheet (WCH copyright): download it from wch-ic.com
+CH32V007DS0.PDF
+
+# PlatformIO build output and generated IDE files
+throttle_tester/.pio/
+throttle_tester/.vscode/
