@@ -16,6 +16,23 @@
  * registers, which latch at the next update event. The sampled period's
  * phase order and applied voltage are kept in a two-entry ring.
  *
+ * With PWM_PERIODS_PER_TICK 2 a control tick spans two PWM periods and the
+ * update interrupt fires at both bottoms:
+ *
+ *   bottom k,0           bottom k,1            bottom k+1,0
+ *     |--- first period ---|--- second period ---|
+ *     control interrupt    short interrupt       control interrupt
+ *
+ * The control interrupt of tick k reads the samples of tick k-1, computes
+ * the voltage of tick k+1 and stages two sets of compare values for it:
+ * nominal - pattern for the first period, nominal + pattern and the two
+ * ADC triggers for the second one, the only one sampled. The registers
+ * are preloaded and latch at each bottom, so the sets are written at two
+ * instants: the short interrupt (after bottom k,1) writes the first-period
+ * set of tick k+1 with no trigger, the control interrupt of tick k+1
+ * writes the second-period set as it enters. Which bottom starts a tick is
+ * a software convention: after a lost update the two roles simply swap.
+ *
  * Units: currents mA, voltages mV, flux Q14 per unit (16384 = rotor flux),
  * angles uint16 (65536 = one electrical turn), speeds in angle units per
  * tick with 16 fractional bits. No division in the interrupt path.
@@ -159,6 +176,16 @@ typedef struct
     int16_t  pat[3];                       /* measurement pattern, negated every other tick */
     int16_t  nom_hold[3];                  /* nominal compare values of the even tick */
     sample_desc_t desc[2];
+#if PWM_PERIODS_PER_TICK == 2U
+    /* compare values staged by the control interrupt for the tick that
+     * follows: st_o for its first PWM period (pattern taken back, no
+     * sample), st_s and the two triggers for its second one (pattern added,
+     * sampled) */
+    uint16_t st_o[3], st_s[3];
+    uint16_t st_ta, st_tb;
+    uint8_t  half;                         /* 1: the next update is the middle of the tick */
+    uint32_t isr_t0;                       /* SysTick count when the last control interrupt entered */
+#endif
 
     /* protections */
     uint8_t  oc_count;
@@ -322,6 +349,35 @@ RAMFUNC static inline void outputs_disable(void)
     TIM1->BDTR &= (uint16_t)~TIM_MOE;
 }
 
+#if PWM_PERIODS_PER_TICK == 2U
+/* compare value TIM2 never reaches (TIM1 resets it every PWM period): its
+ * output stays low and the ADC sees no rising edge */
+#define TRIG_NONE              0xFFFFU
+/* SysTick counts HCLK / 8 (Delay_Init): timer ticks per SysTick count */
+#define SYSTICK_TO_TIM_TICKS   8U
+/* SysTick counts between two control interrupts above which one was lost */
+#define ISR_GAP_MAX            ((3U * PWM_PERIODS_PER_TICK * 2U * PWM_PERIOD_TICKS) / (2U * SYSTICK_TO_TIM_TICKS))
+
+/* o: first PWM period of the next tick, s: second (sampled) one */
+RAMFUNC static inline void stage_regs(uint32_t ou, uint32_t ov, uint32_t ow,
+                                      uint32_t su, uint32_t sv, uint32_t sw,
+                                      uint32_t trig_a, uint32_t trig_b)
+{
+    m.st_o[0] = (uint16_t)ou;
+    m.st_o[1] = (uint16_t)ov;
+    m.st_o[2] = (uint16_t)ow;
+    m.st_s[0] = (uint16_t)su;
+    m.st_s[1] = (uint16_t)sv;
+    m.st_s[2] = (uint16_t)sw;
+    m.st_ta   = (uint16_t)trig_a;
+    m.st_tb   = (uint16_t)trig_b;
+}
+
+RAMFUNC static inline void write_regs(uint32_t cu, uint32_t cv, uint32_t cw, uint32_t trig_a, uint32_t trig_b)
+{
+    stage_regs(cu, cv, cw, cu, cv, cw, trig_a, trig_b);
+}
+#else
 RAMFUNC static inline void write_regs(uint32_t cu, uint32_t cv, uint32_t cw, uint32_t trig_a, uint32_t trig_b)
 {
     TIM1->CH1CVR = cu;
@@ -330,6 +386,7 @@ RAMFUNC static inline void write_regs(uint32_t cu, uint32_t cv, uint32_t cw, uin
     TIM2->CH3CVR = trig_a;     /* injected group: shunt on the up-count, Vbus, NTC */
     TIM2->CH1CVR = trig_b;     /* regular group: shunt on the down-count           */
 }
+#endif
 
 RAMFUNC static inline int32_t raw_to_ma(uint16_t raw)
 {
@@ -482,7 +539,14 @@ RAMFUNC static inline void observer_reset(uint16_t theta)
  * turns; at standstill both schemes push by W.
  * (A per-phase "pay back next period" scheme was tried first: with three
  * nearly equal voltages the pushed phases swap roles every period and the
- * DC voltage is lost; the controller then sees nothing below ~1 V.) */
+ * DC voltage is lost; the controller then sees nothing below ~1 V.)
+ *
+ * Two PWM periods per tick. The pattern is computed on every tick, added
+ * in the second (sampled) period and taken back in the first one, around
+ * the same nominal values: each phase keeps its nominal mean over the
+ * tick, every tick is sampled, and the pattern rings at the control rate.
+ * The shunt samples sit in the middle of the second period, where the
+ * current excursion of the pattern equals its mean over the tick. */
 RAMFUNC static void modulate(uint16_t theta, sample_desc_t *d)
 {
     int32_t s = foc_sin(theta), c = foc_cos(theta);
@@ -490,6 +554,9 @@ RAMFUNC static void modulate(uint16_t theta, sample_desc_t *d)
     int32_t vb = (m.vd * s + m.vq * c) >> 15;
     int32_t vb3 = (vb * FOC_SQRT3_Q14) >> 14;
     int32_t v[3], nom[3], cc[3];
+#if PWM_PERIODS_PER_TICK == 2U
+    int32_t cq[3];              /* compare values of the period that is not sampled */
+#endif
     int32_t vmax, vmin, off, k;
     uint8_t lo, mid, hi, t;
     int32_t d1, d2;
@@ -514,6 +581,25 @@ RAMFUNC static void modulate(uint16_t theta, sample_desc_t *d)
         nom[t] = foc_clamp(nom[t], (int32_t)PWM_CCR_MIN, (int32_t)PWM_CCR_MAX);
     }
 
+#if PWM_PERIODS_PER_TICK == 2U
+    /* pattern of this tick, from the nominal order: just enough to open
+     * both windows to W in the sampled period */
+    lo = 0; mid = 1; hi = 2;
+    if (nom[lo] > nom[mid]) { t = lo; lo = mid; mid = t; }
+    if (nom[mid] > nom[hi]) { t = mid; mid = hi; hi = t; }
+    if (nom[lo] > nom[mid]) { t = lo; lo = mid; mid = t; }
+    d1 = nom[mid] - nom[lo];
+    d2 = nom[hi] - nom[mid];
+    m.pat[0] = m.pat[1] = m.pat[2] = 0;
+    if (d1 < (int32_t)SHUNT_MIN_WINDOW_TICKS)
+    {
+        m.pat[lo] = (int16_t)-((int32_t)SHUNT_MIN_WINDOW_TICKS - d1);
+    }
+    if (d2 < (int32_t)SHUNT_MIN_WINDOW_TICKS)
+    {
+        m.pat[hi] = (int16_t)((int32_t)SHUNT_MIN_WINDOW_TICKS - d2);
+    }
+#else
     if ((m.tick & 1U) == 0U)
     {
         /* even tick: new measurement pattern from the nominal order */
@@ -570,6 +656,7 @@ RAMFUNC static void modulate(uint16_t theta, sample_desc_t *d)
         m.pat[1] = (int16_t)-m.pat[1];
         m.pat[2] = (int16_t)-m.pat[2];
     }
+#endif
 
     for (t = 0; t < 3; t++)
     {
@@ -579,6 +666,11 @@ RAMFUNC static void modulate(uint16_t theta, sample_desc_t *d)
             cc[t] = foc_clamp(cc[t], (int32_t)PWM_CCR_MIN, (int32_t)PWM_CCR_MAX);
             valid = 0;                           /* pattern clipped: windows and mean both off */
         }
+#if PWM_PERIODS_PER_TICK == 2U
+        /* the other period gives the pattern back; clipped, only the mean
+         * voltage is off, and the observer is told (see below) */
+        cq[t] = foc_clamp(nom[t] - m.pat[t], (int32_t)PWM_CCR_MIN, (int32_t)PWM_CCR_MAX);
+#endif
     }
 
     /* actual order decides which phase each sample belongs to */
@@ -610,16 +702,31 @@ RAMFUNC static void modulate(uint16_t theta, sample_desc_t *d)
         /* both triggers open a sampling window that ENDS at the wanted
          * instant: cx + a on the up-count, its mirror around the top on the
          * down-count */
+#if PWM_PERIODS_PER_TICK == 2U
+        stage_regs((uint32_t)cq[PH_U], (uint32_t)cq[PH_V], (uint32_t)cq[PH_W],
+                   (uint32_t)cc[PH_U], (uint32_t)cc[PH_V], (uint32_t)cc[PH_W],
+                   (uint32_t)(cx + a - (int32_t)SHUNT_SAMPLE_TICKS + TIM2_SKEW_TICKS),
+                   (uint32_t)(2 * (int32_t)PWM_PERIOD_TICKS - cx - a - (int32_t)SHUNT_SAMPLE_TICKS
+                              + TIM2_SKEW_TICKS + SHUNT_DOWN_SKEW_TICKS));
+#else
         write_regs((uint32_t)cc[PH_U], (uint32_t)cc[PH_V], (uint32_t)cc[PH_W],
                    (uint32_t)(cx + a - (int32_t)SHUNT_SAMPLE_TICKS + TIM2_SKEW_TICKS),
                    (uint32_t)(2 * (int32_t)PWM_PERIOD_TICKS - cx - a - (int32_t)SHUNT_SAMPLE_TICKS
                               + TIM2_SKEW_TICKS + SHUNT_DOWN_SKEW_TICKS));
+#endif
     }
 
     /* voltage really applied (observer input): Clarke of the compare values */
     {
+#if PWM_PERIODS_PER_TICK == 2U
+        /* mean of the two periods of the tick (sums: one more bit to drop) */
+        int32_t su = cc[PH_U] + cq[PH_U], sv = cc[PH_V] + cq[PH_V], sw = cc[PH_W] + cq[PH_W];
+        int32_t ta = ((2 * su - sv - sw) * 21845) >> 17;                      /* / 3      */
+        int32_t tb = ((sv - sw) * 37837) >> 17;                               /* / sqrt 3 */
+#else
         int32_t ta = ((2 * cc[PH_U] - cc[PH_V] - cc[PH_W]) * 21845) >> 16;    /* / 3      */
         int32_t tb = ((cc[PH_V] - cc[PH_W]) * 37837) >> 16;                   /* / sqrt 3 */
+#endif
         int32_t kv = m.k_mv_per_tick_q12;
         d->va_mv = (int16_t)foc_clamp((ta * kv) >> 12, -32767, 32767);
         d->vb_mv = (int16_t)foc_clamp((tb * kv) >> 12, -32767, 32767);
@@ -1295,8 +1402,26 @@ RAMFUNC void TIM1_UP_IRQHandler(void)
     uint32_t stat;
     uint16_t raw_a, raw_b, t;
     uint8_t  both_ok;
+#if PWM_PERIODS_PER_TICK == 2U
+    uint32_t t0;
+#endif
 
     TIM1->INTFR = (uint16_t)~TIM_UIF;
+#if PWM_PERIODS_PER_TICK == 2U
+    if (m.half)
+    {
+        /* middle of the tick (or later, when the control interrupt ran
+         * past it): the first period of the next tick, staged by the
+         * control interrupt that just ended. No shunt sample in it. */
+        m.half = 0;
+        TIM1->CH1CVR = m.st_o[0];
+        TIM1->CH2CVR = m.st_o[1];
+        TIM1->CH3CVR = m.st_o[2];
+        TIM2->CH3CVR = TRIG_NONE;
+        TIM2->CH1CVR = TRIG_NONE;
+        return;
+    }
+#endif
     if (TIM1->CTLR1 & TIM_DIR)
     {
         /* Update event at the top: the repetition counter is out of phase
@@ -1314,6 +1439,24 @@ RAMFUNC void TIM1_UP_IRQHandler(void)
         }
         return;
     }
+#if PWM_PERIODS_PER_TICK == 2U
+    /* second period of this tick, staged one tick ago: it latches at the
+     * next bottom, with the two triggers of its shunt samples */
+    m.half = 1;
+    TIM1->CH1CVR = m.st_s[0];
+    TIM1->CH2CVR = m.st_s[1];
+    TIM1->CH3CVR = m.st_s[2];
+    TIM2->CH3CVR = m.st_ta;
+    TIM2->CH1CVR = m.st_tb;
+    /* a lost tick shows as a gap between two control interrupts */
+    t0 = SysTick->CNT;
+    if (m.tick != 0U && (uint32_t)(t0 - m.isr_t0) > ISR_GAP_MAX)
+    {
+        m.overrun++;
+        m.ovr_win++;
+    }
+    m.isr_t0 = t0;
+#endif
 
     /* samples of the period that just ended */
     m.tim2_cnt_at_isr = (uint16_t)TIM2->CNT;
@@ -1347,6 +1490,12 @@ RAMFUNC void TIM1_UP_IRQHandler(void)
         }
         m.ovr_win = 0;
     }
+#if PWM_PERIODS_PER_TICK == 2U
+    /* the update flag of the middle of the tick is normally pending here:
+     * the duration comes from SysTick, in timer ticks */
+    t = (uint16_t)((SysTick->CNT - t0) * SYSTICK_TO_TIM_TICKS);
+    if (t > m.isr_max) m.isr_max = t;
+#else
     t = TIM1->CNT;
     if (TIM1->CTLR1 & TIM_DIR) t = (uint16_t)(2U * PWM_PERIOD_TICKS - t);
     if (t > m.isr_max) m.isr_max = t;
@@ -1355,6 +1504,7 @@ RAMFUNC void TIM1_UP_IRQHandler(void)
         m.overrun++;
         m.ovr_win++;
     }
+#endif
 }
 
 void TIM1_BRK_IRQHandler(void)
@@ -1675,6 +1825,10 @@ uint8_t foc_init(void)
     m.desc[1].bridge = 0;
     m.zm_wmin = m.zm_wmin_hi = 32767;
     m.zm_wmax = m.zm_wmax_hi = -32768;
+#if PWM_PERIODS_PER_TICK == 2U
+    m.half = 0;
+    write_regs(PWM_CCR_MIN, PWM_CCR_MIN, PWM_CCR_MIN, TRIG_A_DEFAULT, TRIG_B_DEFAULT);
+#endif
 
     gpio_init();
     pga_init();

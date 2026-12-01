@@ -4,8 +4,9 @@
  * foc.h - sensorless field-oriented control for the Cogless ESC
  * (CH32M007G8R6 with integrated 3-phase gate driver, single shunt).
  *
- * Control tick = one PWM period (PWM_FREQ_HZ), in the TIM1 update
- * interrupt at the bottom of the centre-aligned count:
+ * Control tick = one PWM period, or two (PWM_PERIODS_PER_TICK: 40 kHz PWM
+ * with a 20 kHz loop), in the TIM1 update interrupt at the bottom of the
+ * centre-aligned count:
  *   - two mirrored shunt samples per period (TIM2 CC3 on the up-count,
  *     CC1 on the down-count) give one phase current free of ripple, two
  *     consecutive periods give two phases, the third is the negated sum
@@ -91,7 +92,7 @@ uint32_t      foc_millis(void);            /* ms since boot (control tick)   */
 
 typedef struct
 {
-    uint16_t isr_max_ticks;   /* longest control interrupt, TIM1 ticks        */
+    uint16_t isr_max_ticks;   /* longest control interrupt, TIM1 ticks (a tick lasts CLK / CTRL_TICK_HZ = 2400) */
     uint16_t overrun;         /* control ticks lost since foc_init            */
     uint16_t sample_miss;     /* ticks without both shunt samples             */
     uint16_t sample_invalid;  /* ticks with no vector wide enough to sample   */

@@ -16,6 +16,7 @@ Bench state on 2026-12-01, 12.5 V current-limited supply, unloaded A2212/10T 140
 - holds 29 400, 44 200, 59 100 and 73 600 eRPM for 10 s each, no fault, no missed sample. 73 600 eRPM takes 5.4 V on the q axis, the limit at this supply is about 5.9 V;
 - the angle advance was 0.75 period too long: the d voltage grew as the square of the speed (1005 mV at 59 000 eRPM). With `FOC_ANGLE_ADV_Q2 6` it reads 10 mV at 59 100 eRPM and 5 mV at 73 600 eRPM;
 - the RC input decodes the throttle tester (997 us at minimum); it has not driven the motor yet.
+- 40 kHz PWM with the loop on every other period (same day, same motor): starts twice out of two (30 000 and 60 000 eRPM ceilings), holds 29 350 and 58 800 eRPM for 10 s, no fault, no missed sample, d voltage -22 and 2 mV. Longest control interrupt 1952 ticks out of 2400.
 
 Not validated yet: any load or propeller, speeds above 75 000 eRPM, the RC throttle input on a running motor, a restart on a spinning rotor, a battery instead of the lab supply.
 
@@ -34,7 +35,7 @@ Not validated yet: any load or propeller, speeds above 75 000 eRPM, the RC throt
 
 ### One PWM period
 
-TIM1 is centre-aligned (mode 2) at 20 kHz, with the repetition counter set so that one update event per period occurs at the bottom of the count. TIM1 TRGO resets TIM2 at that instant, so TIM2 counts the time since the bottom.
+TIM1 is centre-aligned (mode 2), with the repetition counter set so that one update event per period occurs at the bottom of the count. The description below is for one control tick per PWM period (20 kHz, `PWM_PERIODS_PER_TICK 1`); the default is now 40 kHz PWM with a 20 kHz loop, see "Two PWM periods per control tick" further down. TIM1 TRGO resets TIM2 at that instant, so TIM2 counts the time since the bottom.
 
 ```
 bottom          c_lo        c_mid        c_hi      top
@@ -49,6 +50,17 @@ TIM2's compare outputs are enabled (the compare event only reaches the ADC trigg
 - **Two periods give the vector.** Consecutive periods read different phases. The d/q estimate is corrected each period along the axis of the phase just read, with the frame angle of the sampling instant, so a constant d/q current is exact at any speed; the estimate closes in by half the error per period.
 - When the modulation makes a window shorter than `SHUNT_MIN_WINDOW_TICKS` (2 us), a measurement pattern is added to the compare values: the outer phases are pushed apart on one period, just enough to open the windows to 2 us, and pulled back by the same amount on the next, so every phase keeps its exact average voltage over two periods. The shunt is then read on one period out of two (`SHUNT_PATTERN_MINIMAL 1`). At low modulation this is audible (a tone at half the PWM frequency) and it is expensive on a low-inductance motor: 12 V across 3 uH for 2 us is several amps, so with 4 A of mean current the phase currents peak at 15 to 18 A (simulated; 17.8 A between two samples was read on the board with the wider `SHUNT_PATTERN_MINIMAL 0` pattern). The naive "pay back next period" variant loses the DC voltage when the three phases are nearly equal; it was removed after it made the controller blind below ~1 V.
 - The interrupt at the bottom reads the samples of the previous period, runs the loop and writes the preloaded compare registers for the next one. The phase order and the applied voltage of each period travel in a two-entry ring so the observer always sees matching voltage and current.
+
+### Two PWM periods per control tick
+
+The control path takes up to 1950 timer ticks (41 us): it fits a 20 kHz period, not a shorter one. `PWM_FREQ_HZ 40000` with `PWM_PERIODS_PER_TICK 2` keeps the loop at 20 kHz and runs it on every other PWM period:
+
+- the update interrupt fires at both bottoms of a tick. The first one is the control loop; the second one (a few register writes) only loads compare values;
+- the two periods of a tick carry the same nominal voltage. The measurement pattern is added in the second period, the only one sampled, and taken back in the first: it rings at 20 kHz instead of 10 kHz, and every tick brings a shunt sample (the 20 kHz scheme lost every other one while a pattern ran);
+- the compare registers are preloaded and latch at each bottom, so each interrupt writes the set of the period after the next bottom. The ADC triggers are written with the second-period set and replaced by a value TIM2 never reaches for the first period;
+- the shunt samples sit in the middle of the second period, where the current excursion of the pattern equals its mean over the tick; the measured current is 1.75 ticks old when its voltage applies (`FOC_ANGLE_ADV_I_Q2 7`).
+
+The cost: the sampling window, the dead time and the lowest compare value are fixed numbers of ticks and weigh twice as much on a period half as long. The voltage limit drops from 0.50 to 0.44 of the bus voltage (about 5.2 V on the q axis at 12.6 V, 70 000 eRPM on the A2212), and at high modulation some ticks have no vector that can be sampled (7.6 % of them at 59 000 eRPM, the currents are then held).
 
 ### Control loop (no division, no floating point)
 

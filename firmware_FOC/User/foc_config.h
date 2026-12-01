@@ -13,9 +13,17 @@
 #include "motor_params.h"
 
 /* ------------------------------------------------------------------ PWM */
-/* the full control path measured 984 ticks in BEEP (no observer) on
- * 2026-10-02, RUN adds the observer: 20 kHz leaves about half the period */
-#define PWM_FREQ_HZ              20000U
+/* The full control path takes up to 1850 timer ticks in RUN (38 us, read
+ * on the board): it fits a 20 kHz period (2400 ticks), not a shorter one.
+ * PWM_PERIODS_PER_TICK 2 runs the control loop on every other PWM period
+ * instead: 40 kHz PWM with the same 20 kHz loop. The two periods of a
+ * control tick carry the same nominal voltage; the measurement pattern
+ * (see the sampling section) is added in the second one, which is the one
+ * sampled, and taken back in the first one, so it rings at the control
+ * rate (20 kHz) instead of half of it (10 kHz, audible).
+ * Validated pairs: 20000 / 1 and 40000 / 2. */
+#define PWM_FREQ_HZ              40000U
+#define PWM_PERIODS_PER_TICK     2U
 /* centre-aligned: 0 -> ARR -> 0 in one PWM period */
 #define PWM_PERIOD_TICKS         (BOARD_TIM1_CLK_HZ / (2U * PWM_FREQ_HZ))
 #define PWM_DEAD_TIME_NS         400U
@@ -91,7 +99,7 @@
 #define SHUNT_SIGN               1
 
 /* ---------------------------------------------------------- control tick */
-#define CTRL_TICK_HZ             PWM_FREQ_HZ
+#define CTRL_TICK_HZ             (PWM_FREQ_HZ / PWM_PERIODS_PER_TICK)
 #define CTRL_DT_US               (1000000U / CTRL_TICK_HZ)
 #define MS_TO_TICKS(ms)          ((uint32_t)(ms) * CTRL_TICK_HZ / 1000U)
 /* electrical rpm -> rotor speed in angle units (65536 = one electrical
@@ -110,8 +118,15 @@
 #define CC_KP_Q16                ((int32_t)(MOTOR_L_UH * 1e-6 * CC_W_RAD * 65536.0 + 0.5))        /* mV per mA, Q16 */
 #define CC_KI_Q16                ((int32_t)(MOTOR_R_MOHM * 1e-3 * CC_W_RAD * 65536.0 / CTRL_TICK_HZ + 0.5))
 /* voltage vector limit as a fraction of Vbus: linear SVM range (1/sqrt 3)
- * reduced by the bootstrap cap and one sampling window */
-#define V_LIM_Q16                ((int32_t)(0.57735 * (double)(PWM_CCR_MAX - SHUNT_MIN_WINDOW_TICKS) / PWM_PERIOD_TICKS * 65536.0))
+ * reduced by the bootstrap cap and one sampling window, and by what the
+ * compare range leaves on each side of the middle (the lower bound is a
+ * fixed number of ticks, it weighs more on a short period) */
+#define V_SPAN_A_TICKS           (PWM_CCR_MAX - SHUNT_MIN_WINDOW_TICKS)
+#define V_SPAN_B_TICKS           (2U * (PWM_PERIOD_TICKS / 2U - PWM_CCR_MIN))
+#define V_SPAN_C_TICKS           (2U * (PWM_CCR_MAX - PWM_PERIOD_TICKS / 2U))
+#define V_SPAN_AB_TICKS          (V_SPAN_A_TICKS < V_SPAN_B_TICKS ? V_SPAN_A_TICKS : V_SPAN_B_TICKS)
+#define V_SPAN_TICKS             (V_SPAN_AB_TICKS < V_SPAN_C_TICKS ? V_SPAN_AB_TICKS : V_SPAN_C_TICKS)
+#define V_LIM_Q16                ((int32_t)(0.57735 * (double)V_SPAN_TICKS / PWM_PERIOD_TICKS * 65536.0))
 /* d-axis share of the limit (3/8); q gets sqrt(1 - (3/8)^2) = 0.927 */
 #define VD_LIM_SHIFT_NUM         3
 #define VQ_LIM_Q14               15186
@@ -144,10 +159,16 @@
  * 0.78 period (13 degrees at 59 000 eRPM); with 6 it reads 10 mV at
  * 59 100 eRPM (m.run_vd_mv). */
 #define FOC_ANGLE_ADV_Q2         6
-/* age of the measured phase current, same unit: it is the one at the top
- * of the previous period, 2 periods before the middle of the period being
- * computed */
+/* age of the measured phase current, in quarter control ticks, counted
+ * back from the middle of the tick being computed. One PWM period per tick:
+ * the sample is the one at the top of the previous period, 2 ticks. Two
+ * PWM periods per tick: it is taken at the top of the second period of the
+ * previous tick, a quarter tick before the interrupt: 1.75 ticks. */
+#if PWM_PERIODS_PER_TICK == 2U
+#define FOC_ANGLE_ADV_I_Q2       7
+#else
 #define FOC_ANGLE_ADV_I_Q2       8
+#endif
 /* observer radius error (Q14, 8192 = 50 %) tolerated in closed loop */
 #define OBS_FLUX_ERR_MAX_Q14     8192
 #define OBS_DESYNC_MS            200U
@@ -282,6 +303,12 @@
 #define TEST_AUTORUN_OFF_MS      15000U    /* an unloaded rotor needs more than 8 s to coast to a stop */
 
 /* ------------------------------------------------------------ sanity */
+#if PWM_PERIODS_PER_TICK != 1U && PWM_PERIODS_PER_TICK != 2U
+#error "PWM_PERIODS_PER_TICK must be 1 or 2"
+#endif
+#if PWM_PERIODS_PER_TICK == 2U && !SHUNT_PATTERN_MINIMAL
+#error "two PWM periods per tick: only the minimal measurement pattern is implemented"
+#endif
 #if (2U * SHUNT_MIN_WINDOW_TICKS + SHUNT_TRIG_DELAY_TICKS) > PWM_CCR_MAX / 2U
 #error "sampling windows too long for this PWM period"
 #endif
