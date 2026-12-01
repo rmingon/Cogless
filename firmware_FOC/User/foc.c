@@ -3,35 +3,29 @@
 /*
  * foc.c - sensorless single-shunt FOC, see foc.h.
  *
- * Timing in one PWM period (TIM1 centre-aligned, counting 0 -> ARR -> 0;
- * TIM2 is reset by TIM1 at the bottom and carries both ADC triggers):
+ * One PWM period (TIM1 centre-aligned, 0 -> ARR -> 0; TIM2 is reset by TIM1
+ * at the bottom and carries both ADC triggers):
  *
  *   bottom          c_lo        c_mid        c_hi      top
  *     |--- V7 -------|--- Vb -----|--- Va -----|-- V0 --|-- (mirror) --|
  *     UEV, ISR k     ^ +delay: B  ^ +delay: A, Vbus, NTC
  *                    (TIM2 CC1)   (TIM2 CC3)
  *
- * ISR k (at the bottom) reads the samples of period k-1, computes the
- * voltages of period k+1 and writes them to the preloaded compare
- * registers, which latch at the next update event. The sampled period's
- * phase order and applied voltage are kept in a two-entry ring.
+ * ISR k reads the samples of tick k-1 and computes the voltages of tick
+ * k+1. The compare registers are preloaded and latch at each bottom. The
+ * sampled period's phase order and applied voltage sit in a two-entry ring.
  *
- * With PWM_PERIODS_PER_TICK 2 a control tick spans two PWM periods and the
- * update interrupt fires at both bottoms:
+ * PWM_PERIODS_PER_TICK 2: a tick spans two PWM periods and the update
+ * interrupt fires at both bottoms.
  *
  *   bottom k,0           bottom k,1            bottom k+1,0
  *     |--- first period ---|--- second period ---|
  *     control interrupt    short interrupt       control interrupt
  *
- * The control interrupt of tick k reads the samples of tick k-1, computes
- * the voltage of tick k+1 and stages two sets of compare values for it:
- * nominal - pattern for the first period, nominal + pattern and the two
- * ADC triggers for the second one, the only one sampled. The registers
- * are preloaded and latch at each bottom, so the sets are written at two
- * instants: the short interrupt (after bottom k,1) writes the first-period
- * set of tick k+1 with no trigger, the control interrupt of tick k+1
- * writes the second-period set as it enters. Which bottom starts a tick is
- * a software convention: after a lost update the two roles simply swap.
+ * First period: nominal - pattern, no sample. Second: nominal + pattern,
+ * sampled. The short interrupt writes the first-period set of tick k+1,
+ * the control interrupt of tick k+1 writes the second-period set on entry.
+ * Which bottom starts a tick is a software convention.
  *
  * Units: currents mA, voltages mV, flux Q14 per unit (16384 = rotor flux),
  * angles uint16 (65536 = one electrical turn), speeds in angle units per
@@ -74,8 +68,7 @@ enum { PH_U = 0, PH_V = 1, PH_W = 2 };
 /* speed ceiling: q current per unit of (W_MAX - speed) >> 10, Q8; full
  * current a quarter of the range below the ceiling */
 #define GOV_W_K_Q8             ((int32_t)(((int64_t)I_MAX_MA * 256) / (((int32_t)W_MAX >> 2) >> 10)))
-/* software over-current: on each shunt sample, and on the filtered d/q
- * currents (the bench build is tighter on both) */
+/* software over-current: each shunt sample, and the filtered d/q currents */
 #if TEST_AUTORUN
 #define I_TRIP_MA              TEST_AUTORUN_I_RAW_TRIP_MA
 #define I_FILT_TRIP_MA         TEST_AUTORUN_I_TRIP_MA
@@ -87,10 +80,9 @@ enum { PH_U = 0, PH_V = 1, PH_W = 2 };
 #define CAL_TICKS              128U                               /* 2 samples per tick -> 256 samples */
 #define CAL_SHIFT              8U
 #define I_CLAMP_MA             32000                              /* keeps the Clarke products inside 32 bits */
-/* The shunt sample is the value held at the END of the ADC sampling window.
- * On the up-count that instant sits SHUNT_A_MAX_TICKS after the edge that
- * opens the vector, or in the middle of the vector when it is shorter than
- * twice that; the down-count sample is its mirror around the top. */
+/* The shunt sample is the value at the END of the ADC sampling window:
+ * SHUNT_A_MAX_TICKS after the edge that opens the vector, or the middle of
+ * the vector when it is shorter than twice that. */
 #define SHUNT_A_MAX_TICKS      ((int32_t)(SHUNT_TRIG_DELAY_TICKS + SHUNT_SAMPLE_TICKS))
 /* highest opening edge of a sampled vector: above it the down-count
  * trigger would fall inside the injected sequence started on the up-count
@@ -104,7 +96,7 @@ typedef struct
     uint8_t neg;        /* 0: one high side conducts, shunt = +i(ph)                  */
                         /* 1: two high sides conduct, shunt = -i(ph)                  */
     uint8_t valid;      /* the sampled vector is at least SHUNT_MIN_WINDOW_TICKS wide */
-    uint8_t bridge;     /* bridge was on during that period                           */
+    uint8_t bridge;     /* bridge on during that period                               */
     int16_t va_mv;      /* alpha / beta voltage applied in that period, after the     */
     int16_t vb_mv;      /* window stretching and clamping (observer input)            */
 } sample_desc_t;
@@ -177,10 +169,8 @@ typedef struct
     int16_t  nom_hold[3];                  /* nominal compare values of the even tick */
     sample_desc_t desc[2];
 #if PWM_PERIODS_PER_TICK == 2U
-    /* compare values staged by the control interrupt for the tick that
-     * follows: st_o for its first PWM period (pattern taken back, no
-     * sample), st_s and the two triggers for its second one (pattern added,
-     * sampled) */
+    /* staged for the next tick: st_o first PWM period (no sample), st_s and
+     * the two triggers second period (sampled) */
     uint16_t st_o[3], st_s[3];
     uint16_t st_ta, st_tb;
     uint8_t  half;                         /* 1: the next update is the middle of the tick */
@@ -209,9 +199,8 @@ typedef struct
     volatile int32_t probe_ia_avg, probe_ib_avg;   /* mA, last 1024 ticks */
     int32_t  probe_vd_q8;                          /* ramped probe voltage */
 #endif
-    int32_t  fault_vd_mv;      /* d voltage when the last fault was raised */
-    /* kept after foc_clear_fault(): which fault came last, how many since
-     * boot, the speed and q values it found */
+    int32_t  fault_vd_mv;      /* d voltage at the last fault */
+    /* kept after foc_clear_fault(): last fault, count since boot, speed and q values */
     uint8_t  fault_last;
     uint16_t fault_n;
     int32_t  fault_omega_q16, fault_vq_mv, fault_iq_ma;
@@ -225,10 +214,9 @@ typedef struct
     uint16_t vbus_start_mv;                /* bus voltage when this run started */
     uint16_t rl_cnt;
     uint8_t  rl_row;
-    /* same log as plain fields, readable in a watch of m without unfolding:
-     * q voltage (mV) and observer speed (omega_q16 >> 12, x 1.1445 = eRPM)
-     * at 2000, 4000, 6000 and 8000 eRPM of forced speed. A rotor that follows shows about 84, 168,
-     * 251 and 335 mV with a 400 uWb motor. */
+    /* RAMP log as plain fields: q voltage (mV) and observer speed
+     * (omega_q16 >> 12, x 1.1445 = eRPM) at 2000, 4000, 6000 and 8000 eRPM
+     * of forced speed. vq follows the speed when the rotor follows. */
     int16_t  rl_vq_2k, rl_vq_4k, rl_vq_6k, rl_vq_8k;
     int16_t  rl_w_2k, rl_w_4k, rl_w_6k, rl_w_8k;
     /* mean phase currents (mA) and d voltage (mV) over the last 51 ms of
@@ -236,14 +224,12 @@ typedef struct
     int32_t  al_sum[3];
     int16_t  al_iu, al_iv, al_iw, al_vd;
     /* extremes of the q voltage while the vector is held still in ALIGN
-     * (mV). A rotor at rest leaves them within a few tens of mV; a rotor
-     * still turning sweeps its back-EMF through them (about 40 mV per
-     * 1000 eRPM with a 400 uWb motor). */
+     * (mV): a few tens of mV at rest, more if the rotor still turns */
     int16_t  al_vq_min, al_vq_max;
-    /* shunt samples over the same 51 ms, mA, as read (before the sign of
-     * the vector): up-count and down-count, even and odd periods, and what
-     * each period read (bits 0-1 phase, bit 2 set = two high sides, -i).
-     * (down - up) / 2 is the ripple the single sample used to sit on. */
+    /* shunt samples over the same 51 ms, mA, before the sign of the vector:
+     * up-count and down-count, even and odd periods, and what each period
+     * read (bits 0-1 phase, bit 2 = two high sides, -i).
+     * (down - up) / 2 is the ripple. */
     int32_t  al_ud[4];
     int16_t  al_up_e, al_dn_e, al_up_o, al_dn_o;
     uint8_t  al_ph_e, al_ph_o;
@@ -355,7 +341,7 @@ RAMFUNC static inline void outputs_disable(void)
 #define TRIG_NONE              0xFFFFU
 /* SysTick counts HCLK / 8 (Delay_Init): timer ticks per SysTick count */
 #define SYSTICK_TO_TIM_TICKS   8U
-/* SysTick counts between two control interrupts above which one was lost */
+/* SysTick counts between two control interrupts above which a tick is missing */
 #define ISR_GAP_MAX            ((3U * PWM_PERIODS_PER_TICK * 2U * PWM_PERIOD_TICKS) / (2U * SYSTICK_TO_TIM_TICKS))
 
 /* o: first PWM period of the next tick, s: second (sampled) one */
@@ -515,38 +501,22 @@ RAMFUNC static inline void observer_reset(uint16_t theta)
  * Fills the descriptor of the period these registers will drive.
  *
  * Sampling. One vector per period is read, on the up-count and at the
- * mirrored instant on the down-count (see foc_config.h): Va = [c_mid, c_hi]
- * gives +i of the phase with the longest pulse, Vb = [c_lo, c_mid] gives -i
- * of the one with the shortest. The vector is chosen so that consecutive
- * periods read different phases.
+ * mirrored instant on the down-count: Va = [c_mid, c_hi] gives +i of the
+ * phase with the longest pulse, Vb = [c_lo, c_mid] gives -i of the one
+ * with the shortest. Consecutive periods read different phases.
  *
- * Windows. On the up-count, Vb = [c_lo, c_mid] and Va = [c_mid,
- * c_hi] are both kept at least SHUNT_MIN_WINDOW_TICKS (W) wide. When they are
- * not, a measurement pattern p is added to the nominal compare values:
- * on an even tick p is computed from the nominal order (lo pushed down by
- * W + d1, hi pushed up by W + d2, only for the short windows), on the odd
- * tick the same pattern is applied negated. Every phase therefore gets
- * +s then -s: the average voltage of each phase over two periods is
- * exactly the nominal one, whatever the order of the phases. In the even
- * period the windows are W + 2 d, in the odd one the two pushed phases
- * swap sides around the middle one and the windows are W. The odd period
- * reuses the nominal values of the even one, so this geometry is exact.
- * SHUNT_PATTERN_MINIMAL pushes by W - d instead of W + d: the even period
- * gets exactly W, the odd one is not measurable (currents held, sampling
- * at half the PWM rate while a pattern runs). The pattern then fades out
- * as the windows open instead of jumping from 2 W to nothing, and its
- * amplitude over an electrical turn drops to about a third once the motor
- * turns; at standstill both schemes push by W.
- * (A per-phase "pay back next period" scheme was tried first: with three
- * nearly equal voltages the pushed phases swap roles every period and the
- * DC voltage is lost; the controller then sees nothing below ~1 V.)
- *
- * Two PWM periods per tick. The pattern is computed on every tick, added
- * in the second (sampled) period and taken back in the first one, around
- * the same nominal values: each phase keeps its nominal mean over the
- * tick, every tick is sampled, and the pattern rings at the control rate.
- * The shunt samples sit in the middle of the second period, where the
- * current excursion of the pattern equals its mean over the tick. */
+ * Windows. Vb and Va are kept at least SHUNT_MIN_WINDOW_TICKS (W) wide by
+ * a pattern added to the nominal compare values (lo pushed down, hi pushed
+ * up, only for the short windows) and taken back the next time, so each
+ * phase keeps its nominal mean voltage.
+ *   One PWM period per tick: + on even ticks, - on odd ticks. With
+ *   SHUNT_PATTERN_MINIMAL the push is W - d (window exactly W) and the odd
+ *   period is not sampled; otherwise W + d and the odd period reuses the
+ *   nominal values of the even one.
+ *   Two PWM periods per tick: + in the second (sampled) period, - in the
+ *   first, every tick. The samples sit in the middle of the second period,
+ *   where the current excursion of the pattern equals its mean over the
+ *   tick. */
 RAMFUNC static void modulate(uint16_t theta, sample_desc_t *d)
 {
     int32_t s = foc_sin(theta), c = foc_cos(theta);
@@ -637,13 +607,10 @@ RAMFUNC static void modulate(uint16_t theta, sample_desc_t *d)
     }
     else
     {
-        /* odd tick: same pattern negated, zero mean over the pair. The
-         * pattern is only the mirror of the even one around the SAME nominal
-         * values: with fresh ones (rotation, or the PI answering the pattern
-         * ripple) the windows of the odd period shrink by the drift and the
-         * period is lost. So while a pattern runs the voltage is updated
-         * every other period. The minimal pattern does not sample the odd
-         * period: it keeps the fresh values. */
+        /* odd tick: same pattern negated. The full pattern reuses the
+         * nominal values of the even tick (the windows would shrink with
+         * fresh ones); the minimal one is not sampled and keeps the fresh
+         * values. */
 #if !SHUNT_PATTERN_MINIMAL
         if (m.pat[0] | m.pat[1] | m.pat[2])
         {
@@ -802,12 +769,8 @@ RAMFUNC static void control(uint16_t raw_a, uint16_t raw_b, uint8_t both_ok)
                 if (k) m.al_ph_o = f; else m.al_ph_e = f;
             }
 
-            /* One phase is read per period: a phase that is too high shows
-             * every other period at worst. The count therefore goes up by 2
-             * on a high sample and down by 1 on a normal one, instead of
-             * being cleared: I_SW_FAULT_SAMPLES high samples in a row trip
-             * as before, one phase high out of two trips a few periods
-             * later. */
+            /* One phase is read per period, so a high phase shows every
+             * other period at worst: +2 on a high sample, -1 otherwise. */
             if (foc_abs(ia_ma) > I_TRIP_MA || foc_abs(ib_ma) > I_TRIP_MA)
             {
                 m.oc_count = (uint8_t)(m.oc_count + 2U);
@@ -860,11 +823,8 @@ RAMFUNC static void control(uint16_t raw_a, uint16_t raw_b, uint8_t both_ok)
         }
         else if (m.state == FOC_STOPPED || m.state == FOC_FAULT)
         {
-            /* The zero of the PGA moves with temperature (seen 2026-11-13:
-             * 0.5 A between the boot calibration and the end of a run). With
-             * the bridge off the shunt carries nothing, so the zero is
-             * followed here, 100 ms after the last driven period, and each
-             * start uses a fresh value. */
+            /* The PGA zero drifts with temperature: with the bridge off it
+             * is tracked here, 100 ms after the last driven period. */
             if (m.off_ticks < MS_TO_TICKS(100U))
             {
                 m.off_ticks++;
@@ -918,11 +878,8 @@ RAMFUNC static void control(uint16_t raw_a, uint16_t raw_b, uint8_t both_ok)
     }
 
     /* observer on the sampled period (voltage and current of the same
-     * period). It runs on every driven period: when the samples of a period
-     * are unusable the currents of the previous one stand in. Skipping it
-     * instead stalls the PLL angle for a period, and the speed estimate
-     * grows by the ratio of skipped periods (seen 2026-11-13: twice the
-     * forced speed with every other period invalid, no hand-off). */
+     * period), on every driven period: without fresh samples the previous
+     * currents stand in. Skipping it would stall the PLL angle. */
     if (d->bridge && (m.state == FOC_ALIGN || m.state == FOC_RAMP || m.state == FOC_RUN))
     {
         observer_step(d->va_mv, d->vb_mv, m.ia, m.ib);
@@ -977,10 +934,9 @@ RAMFUNC static void control(uint16_t raw_a, uint16_t raw_b, uint8_t both_ok)
         }
         theta    = (uint16_t)(m.theta_ol_acc >> 16);
 #if !FOC_PROBE_ALIGN_MV
-        /* A rotor resting half a turn (electrical) away from the alignment
-         * angle feels no torque and may stay there. The vector therefore
-         * starts a quarter turn ahead and comes back to its angle over the
-         * first third of ALIGN: wherever the rotor is, it gets pulled. */
+        /* the vector starts a quarter turn ahead and comes back over the
+         * first third of ALIGN, so a rotor resting half a turn away (no
+         * torque there) still gets pulled */
         if (m.state_ticks < ALIGN_SWEEP_TICKS)
         {
             /* counted down, not divided: the core has no divider and the
@@ -1122,7 +1078,7 @@ RAMFUNC static void control(uint16_t raw_a, uint16_t raw_b, uint8_t both_ok)
                 m.dsy_n         = 0;
                 m.id_ref        = 0;
                 m.iq_ref        = m.reverse ? -START_I_MA : START_I_MA;
-                /* the voltage was on the forced d axis, close to the real q axis */
+                /* the voltage sits on the forced d axis, close to the real q axis */
                 m.pi_q.integ_q16 = m.reverse ? -m.pi_d.integ_q16 : m.pi_d.integ_q16;
                 m.pi_d.integ_q16 = 0;
                 theta = m.theta_hat;
@@ -1165,17 +1121,10 @@ RAMFUNC static void control(uint16_t raw_a, uint16_t raw_b, uint8_t both_ok)
             m.iq_cap_ma += GOV_STEP_MA;
         }
         /* governor, speed ceiling: the allowed q current falls linearly over
-         * the last quarter of the speed range, is zero at W_MAX and goes
-         * negative above it. It acts on the reference at once: the former
-         * integrating cap needed 40 ms to come down from I_MAX_MA and an
-         * unloaded motor went through the ceiling meanwhile (65 000 eRPM
-         * for 30 000 on 2026-11-13).
-         * Zero is not enough as a floor: the shunt path is off by up to an
-         * amp at light load, and with a reference of 0 the motor kept
-         * accelerating (78 700 eRPM the same day). The ceiling may therefore
-         * brake, by GOV_BRAKE_MA at most, and only while the bus stays close
-         * to its value at the start: a lab supply does not absorb the
-         * energy a braking motor sends back. */
+         * the last quarter of the speed range, is zero at W_MAX and negative
+         * above it (braking, GOV_BRAKE_MA at most, and only while the bus
+         * stays close to its value at the start: a lab supply does not
+         * absorb the energy sent back). It acts on the reference at once. */
         {
             int32_t brake = (m.vbus_mv > (uint32_t)m.vbus_start_mv + GOV_BRAKE_DV_MV) ? 0 : GOV_BRAKE_MA;
 
@@ -1209,7 +1158,7 @@ RAMFUNC static void control(uint16_t raw_a, uint16_t raw_b, uint8_t both_ok)
         /* supervision */
         if (spd > W_MAX + (W_MAX >> 1))
         {
-            /* the ceiling did not hold: coast rather than run blind */
+            /* above the ceiling for too long: coast */
             if (++m.ovs_ticks > MS_TO_TICKS(OVERSPEED_MS))
             {
                 enter_fault(FOC_FAULT_OVERSPEED);
@@ -1312,19 +1261,12 @@ RAMFUNC static void control(uint16_t raw_a, uint16_t raw_b, uint8_t both_ok)
 
     /* ---- Park, regulators, modulation ---- */
     {
-        /* Each period brings ONE phase current, taken at the top of the
-         * previous period, FOC_ANGLE_ADV_I_Q2 / 4 periods before the middle
-         * of the one being computed. The d/q estimate is corrected along the
-         * axis of that phase, seen from the frame at that instant:
+        /* Each period brings ONE phase current, FOC_ANGLE_ADV_I_Q2 / 4 ticks
+         * old. The d/q estimate is corrected along the axis of that phase,
+         * seen from the frame at the sampling instant:
          *   i_ph = id cos(theta_m - ph 120) - iq sin(theta_m - ph 120)
-         * Two consecutive periods read different phases, so the estimate
-         * closes in by half the error per period, and a constant d/q
-         * current is exact at any speed. (A Clarke of two phase currents
-         * taken one period apart is 6 % off at 30 000 eRPM and 25 % at
-         * 120 000; and with theta instead of the sampling angle the measured
-         * vector is turned by the advance, 44 degrees at 65 000 eRPM, and
-         * the two regulators fight.) Without a fresh sample the estimate is
-         * held. */
+         * It closes in by half the error per sample and a constant d/q
+         * current is exact at any speed. Without a fresh sample it is held. */
         if (m.cur_ok)
         {
             uint16_t th_p = (uint16_t)(theta - adv_i - (int32_t)d->ph * 21845);
@@ -1424,10 +1366,9 @@ RAMFUNC void TIM1_UP_IRQHandler(void)
 #endif
     if (TIM1->CTLR1 & TIM_DIR)
     {
-        /* Update event at the top: the repetition counter is out of phase
-         * (seen once right after the start). With the bridge off, restart
-         * the count at the bottom; with the bridge on the samples would land
-         * in the wrong vectors, so stop. */
+        /* Update event at the top: the repetition counter is out of phase.
+         * Bridge off: restart the count at the bottom. Bridge on: the
+         * samples would land in the wrong vectors, so stop. */
         m.phase_err++;
         if (m.state == FOC_STOPPED || m.state == FOC_FAULT)
         {
@@ -1663,15 +1604,11 @@ static void tim2_init(void)
     TIM_SelectSlaveMode(TIM2, TIM_SlaveMode_Reset);
 
     /* CH1: ADC regular trigger (shunt on the down-count), CH3: ADC injected
-     * trigger (shunt on the up-count, Vbus, NTC). The compare event only reaches the ADC trigger
-     * input when the channel output is enabled (CCxE = 1, as on the STM32F1
-     * timers this one is modelled on). No pin is in alternate-function mode
-     * for TIM2, so nothing is driven outside the chip.
-     * PWM mode 2: the ADC starts on the RISING edge of the trigger only
-     * (RM 9.2.3). In mode 2 the output is low from the TIM2 reset up to the
-     * compare value and rises at the match. Mode 1 is the opposite: its only
-     * rising edge is at the reset, i.e. at the bottom of TIM1 inside V7,
-     * where the shunt carries no current whatever the compare values.
+     * trigger (shunt on the up-count, Vbus, NTC). The compare event reaches
+     * the ADC only with the channel output enabled (CCxE = 1); no TIM2 pin
+     * is in alternate-function mode, so nothing leaves the chip.
+     * PWM mode 2: the ADC starts on the rising edge, which in mode 2 is the
+     * compare match (in mode 1 it would be the TIM2 reset, inside V7).
      * adc_trigger_selftest() checks the instant at every boot. */
     oc.TIM_OCMode      = TIM_OCMode_PWM2;
     oc.TIM_OutputState = TIM_OutputState_Enable;
@@ -1724,10 +1661,9 @@ static void adc_init(void)
 static void adc_selftest_run(void)
 {
     static const uint8_t ch[4] = { BOARD_BEMF_U_ADC_CH, BOARD_VBAT_ADC_CH, BOARD_NTC_ADC_CH, BOARD_SHUNT_ADC_CH };
-    /* The sample time is per channel and shared by the regular and the
-     * injected group: the long one used here must not stay on Vbus and NTC,
-     * or the injected sequence of the control loop lasts 1056 ticks instead
-     * of 320. */
+    /* The sample time is per channel and shared by both groups: the long
+     * one used here must not stay on Vbus and NTC (the injected sequence
+     * would last 1056 ticks instead of 320). */
     uint32_t samptr = ADC1->SAMPTR2;
     uint8_t i;
 
@@ -1747,23 +1683,17 @@ static void adc_selftest_run(void)
     ADC_RegularChannelConfig(ADC1, BOARD_SHUNT_ADC_CH, 1, ADC_SHUNT_SAMPLE);
 }
 
-/* ADC trigger self-test at init: do the two hardware triggers fire at the
- * TIM2 compare match, or at the TIM2 reset? TIM1 is not running yet, so
- * TIM2 counts freely (one wrap every 65536 ticks). Both compare values are
- * moved far from 0 and far from each other, then TIM2 CNT is read when each
- * end-of-conversion flag rises:
+/* ADC trigger self-test at init: do the two triggers fire at the TIM2
+ * compare match, or at the TIM2 reset? TIM1 is not running yet, so TIM2
+ * counts freely. Both compare values are moved far from 0 and from each
+ * other, then TIM2 CNT is read when each end-of-conversion flag rises:
  *   [0] regular group  (sample B): expected TRIG_TEST_B_TICKS + ~50
  *   [1] injected group (sample A): expected TRIG_TEST_A_TICKS + ~320
- * A small value (a few hundred) means the trigger fires at the reset: the
- * shunt would be sampled in the zero vector and the current loop would be
- * blind. 0xFFFF means no conversion at all. Returns 0 when both are in
- * their window.
- * EOC rises at the end of a regular AND of an injected sequence (RM 9.3.1),
- * so the two triggers are kept 20000 ticks apart: an EOC in the B window can
- * only be the regular group. The settle time covers the longest sequence
- * that may already be under way when the test starts (three conversions at
- * the longest sample time, 1512 ticks): the first version waited 1000 ticks
- * and timed the end of such a sequence instead of the trigger. */
+ * A few hundred = trigger at the reset (shunt sampled in the zero vector),
+ * 0xFFFF = no conversion. Returns 0 when both are in their window.
+ * EOC also rises at the end of an injected sequence (RM 9.3.1), hence the
+ * 20000 ticks between the triggers; the settle time covers a sequence
+ * already under way when the test starts (up to 1512 ticks). */
 #define TRIG_TEST_B_TICKS      20000U
 #define TRIG_TEST_A_TICKS      40000U
 #define TRIG_TEST_TOL_TICKS    600U     /* conversion time + polling latency */
