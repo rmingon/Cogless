@@ -9,7 +9,7 @@
  *   foc_config.h    tunables: PWM, sampling, loops, start-up, limits
  *   foc.c           20 kHz control loop: currents, observer, PI, SVM
  *   foc_math.c      sine table, fixed-point helpers
- *   rc_input.c      servo PWM throttle on J2 (PA1), TIM3 time base
+ *   rc_input.c      servo PWM throttle on J2 (PA1), SysTick time base
  *   telemetry.c     SDI text output (safe without a debugger)
  *
  * Power-up: shunt offset calibration, beeps, then the 1 ms loop: arming,

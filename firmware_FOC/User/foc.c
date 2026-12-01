@@ -246,6 +246,16 @@ typedef struct
     uint8_t  fault_state;
     int32_t  fault_i_ma;
     volatile uint8_t loop_alive;
+    /* zero monitor (debugger): the two shunt samples with the bridge off,
+     * raw LSB. zm_a / zm_b: filtered up-count (injected) and regular sample,
+     * x256. zm_dmin / zm_dmax: extremes of A - B over the last window of
+     * 65536 ticks; the _hi pair only counts periods with the RC input (PA1)
+     * high, 32767 / -32768 when there was none. zm_w*: window in progress. */
+    int32_t  zm_a_x256, zm_b_x256;
+    int16_t  zm_dmin, zm_dmax, zm_dmin_hi, zm_dmax_hi;
+    int16_t  zm_wmin, zm_wmax, zm_wmin_hi, zm_wmax_hi;
+    uint16_t zm_n;
+    uint8_t  zm_pa1_prev;
 } foc_t;
 
 static foc_t m;
@@ -755,6 +765,31 @@ RAMFUNC static void control(uint16_t raw_a, uint16_t raw_b, uint8_t both_ok)
             else
             {
                 int32_t z = (int32_t)((raw_a + raw_b) >> 1);
+
+                if (both_ok)
+                {
+                    /* zero monitor, see foc_t */
+                    int32_t dz = (int32_t)raw_a - (int32_t)raw_b;
+                    uint8_t hi = (uint8_t)((BOARD_RC_PORT->INDR & BOARD_RC_PIN) != 0U);
+
+                    m.zm_a_x256 += (int32_t)raw_a - (m.zm_a_x256 >> 8);
+                    m.zm_b_x256 += (int32_t)raw_b - (m.zm_b_x256 >> 8);
+                    if (dz < m.zm_wmin) m.zm_wmin = (int16_t)dz;
+                    if (dz > m.zm_wmax) m.zm_wmax = (int16_t)dz;
+                    if (hi && m.zm_pa1_prev)
+                    {
+                        if (dz < m.zm_wmin_hi) m.zm_wmin_hi = (int16_t)dz;
+                        if (dz > m.zm_wmax_hi) m.zm_wmax_hi = (int16_t)dz;
+                    }
+                    m.zm_pa1_prev = hi;
+                    if (++m.zm_n == 0U)
+                    {
+                        m.zm_dmin    = m.zm_wmin;    m.zm_dmax    = m.zm_wmax;
+                        m.zm_dmin_hi = m.zm_wmin_hi; m.zm_dmax_hi = m.zm_wmax_hi;
+                        m.zm_wmin = m.zm_wmin_hi = 32767;
+                        m.zm_wmax = m.zm_wmax_hi = -32768;
+                    }
+                }
                 /* only when both samples agree: with the bridge off they
                  * read the same idle amplifier */
                 if (foc_abs(z - BOARD_I_ZERO_EXPECTED) < ZERO_TEST_RANGE_LSB
@@ -1638,6 +1673,8 @@ uint8_t foc_init(void)
     m.iq_cap_ma    = I_MAX_MA;
     m.desc[0].bridge = 0;
     m.desc[1].bridge = 0;
+    m.zm_wmin = m.zm_wmin_hi = 32767;
+    m.zm_wmax = m.zm_wmax_hi = -32768;
 
     gpio_init();
     pga_init();

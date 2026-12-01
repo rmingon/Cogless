@@ -29,6 +29,15 @@ void Delay_Init(void)
 {
     p_us = SystemCoreClock / 8000000;
     p_ms = (uint16_t)p_us * 1000;
+
+    /* Cogless: SysTick runs free from here on (HCLK/8, count up, no reload,
+     * no interrupt) and is never stopped. The delays below wait on CNT
+     * differences, and rc_input.c time-stamps the throttle pulses with it. */
+    SysTick->CTLR = 0;
+    SysTick->SR   = 0;
+    SysTick->CMP  = 0xFFFFFFFFUL;
+    SysTick->CNT  = 0;
+    SysTick->CTLR = (1 << 0);                     /* STE */
 }
 
 /*********************************************************************
@@ -42,17 +51,10 @@ void Delay_Init(void)
  */
 void Delay_Us(uint32_t n)
 {
-    uint32_t i;
+    uint32_t t0 = SysTick->CNT;
+    uint32_t i  = (uint32_t)n * p_us;
 
-    SysTick->SR &= ~(1 << 0);
-    i = (uint32_t)n * p_us;
-
-    SysTick->CMP = i;
-    SysTick->CNT = 0;
-    SysTick->CTLR |=(1 << 0);
-
-    while((SysTick->SR & (1 << 0)) != (1 << 0));
-    SysTick->CTLR &= ~(1 << 0);
+    while ((uint32_t)(SysTick->CNT - t0) < i) { }
 }
 
 /*********************************************************************
@@ -66,17 +68,10 @@ void Delay_Us(uint32_t n)
  */
 void Delay_Ms(uint32_t n)
 {
-    uint32_t i;
-
-    SysTick->SR &= ~(1 << 0);
-    i = (uint32_t)n * p_ms;
-
-    SysTick->CMP = i;
-    SysTick->CNT = 0;
-    SysTick->CTLR |=(1 << 0);
-
-    while((SysTick->SR & (1 << 0)) != (1 << 0));
-    SysTick->CTLR &= ~(1 << 0);
+    while (n--)
+    {
+        Delay_Us(1000);
+    }
 }
 
 /*********************************************************************

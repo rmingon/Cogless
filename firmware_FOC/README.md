@@ -21,7 +21,7 @@ Not validated yet: any load or propeller, speeds above the test ceiling, the RC 
 | `User/foc_config.h` | PWM, sampling windows, loop gains, start-up, limits, test switches |
 | `User/foc.c` | the control loop (TIM1 update interrupt) and the command/status API |
 | `User/foc_math.c` | 1024-entry sine table, integer square root |
-| `User/rc_input.c` | servo PWM throttle on PA1, EXTI + TIM3 time base |
+| `User/rc_input.c` | servo PWM throttle on PA1, EXTI + SysTick time base |
 | `User/telemetry.c` | SDI text output that gives up when no debugger listens |
 | `User/main.c` | 1 ms loop: arming, derating, LED, telemetry, watchdog |
 

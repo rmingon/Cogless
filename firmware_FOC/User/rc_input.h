@@ -3,9 +3,11 @@
 /*
  * rc_input.h - servo PWM (1000..2000 us) throttle input on J2.3 (PA1).
  *
- * EXTI interrupt on both edges of PA1, time-stamped by TIM3 running as a
- * free 1 MHz counter. TIM2 is not available here: the FOC loop uses it as
- * a slave of TIM1 for the second shunt sample. No TIM2/TIM3 remap either:
+ * EXTI interrupt on both edges of PA1, time-stamped by SysTick, which
+ * Delay_Init() starts as a free 32-bit counter at HCLK/8 (6 MHz). TIM2 is
+ * not available here: the FOC loop uses it as a slave of TIM1 for the
+ * second shunt sample. TIM3 has no prescaler (48 MHz, 16 bit), too short
+ * for a 2 ms pulse. No TIM2 remap either:
  * TIM2 remaps 5/6 would steal PA0/PA2/PA3 from the TIM1 gate driver.
  * Anything outside 800..2300 us is ignored. A missing signal for
  * RC_TIMEOUT_MS invalidates the input (failsafe).
