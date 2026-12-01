@@ -15,9 +15,9 @@
 
 #define MOTOR_POLE_PAIRS         7U
 #define MOTOR_KV_RPM_V           1400U
-/* as the controller sees it (winding + MOSFETs + traces): d voltage over
- * d current held in ALIGN (m.al_vd, m.al_iu) */
-#define MOTOR_R_MOHM             25U
+/* as the controller sees it (winding + MOSFETs + traces): slope of the d
+ * voltage against the d current, locked rotor (FOC_PROBE_ALIGN_MV) */
+#define MOTOR_R_MOHM             40U
 /* sets the current-loop gain: too high makes the loop too stiff, too low
  * only slower. From the ripple between the two shunt samples in ALIGN
  * (m.al_up_e, m.al_dn_e): L = Vbus dt / (1.5 di). */

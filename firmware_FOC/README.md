@@ -15,10 +15,10 @@ Bench state on 2026-12-01, 12.5 V current-limited supply, unloaded A2212/10T 140
 - starts seven times out of seven, hand-off below 7 000 eRPM;
 - holds 29 400, 44 200, 59 100 and 73 600 eRPM for 10 s each, no fault, no missed sample. 73 600 eRPM takes 5.4 V on the q axis, the limit at this supply is about 5.9 V;
 - the angle advance was 0.75 period too long: the d voltage grew as the square of the speed (1005 mV at 59 000 eRPM). With `FOC_ANGLE_ADV_Q2 6` it reads 10 mV at 59 100 eRPM and 5 mV at 73 600 eRPM;
-- the RC input decodes the throttle tester (997 us at minimum); it has not driven the motor yet.
+- RC throttle from the Uno tester, no load: 7 % idles at 12 200 eRPM (low-speed current floor), 10 % reaches 68 500 eRPM, no fault. The pulse width is filtered: the control loop delays its interrupt by up to 40 us.
 - 40 kHz PWM with the loop on every other period (same day, same motor): starts twice out of two (30 000 and 60 000 eRPM ceilings), holds 29 350 and 58 800 eRPM for 10 s, no fault, no missed sample, d voltage -22 and 2 mV. Longest control interrupt 1952 ticks out of 2400.
 
-Not validated yet: any load or propeller, speeds above 75 000 eRPM, the RC throttle input on a running motor, a restart on a spinning rotor, a battery instead of the lab supply.
+Not validated yet: any load or propeller, speeds above 75 000 eRPM, a restart on a spinning rotor, a battery instead of the lab supply.
 
 ## Architecture
 

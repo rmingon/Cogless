@@ -77,6 +77,11 @@
  * battery minus. Set to -1 if the samples come out negative during the
  * alignment (foc_diag.i_a_ma). */
 #define SHUNT_SIGN               1
+/* The shunt path reads high while the current ramps in the sampled vector
+ * (sample later than its nominal instant, shunt inductance): by this many
+ * mA per mV of voltage across the phase inductance, Q10. 0 disables.
+ * Trim: FOC_PROBE_ALIGN_MV 1 (no voltage, no current) must read id near 0. */
+#define SHUNT_RAMP_COMP_Q10      195
 
 /* ---------------------------------------------------------- control tick */
 #define CTRL_TICK_HZ             (PWM_FREQ_HZ / PWM_PERIODS_PER_TICK)
@@ -175,6 +180,10 @@
  * ERPM_MAX the q reference is folded back. */
 #define ERPM_MAX                 ((CTRL_TICK_HZ / 10U) * 60U)   /* 120 000 at 20 kHz */
 #define ERPM_MIN_RUN             1500U     /* below this in RUN for STALL_MS: stall */
+/* low-speed floor: with the throttle applied the q current is at least
+ * START_I_MA below RUN_FLOOR_ERPM, fading to 0 at twice that speed. The
+ * observer is weak at low speed; this sets the idle speed. */
+#define RUN_FLOOR_ERPM           8000U
 #define STALL_MS                 300U
 #define STOP_THROTTLE_MS         300U      /* zero throttle this long: outputs off (coast) */
 #define GOV_STEP_MA              20        /* fold-back slope, mA per tick */

@@ -60,6 +60,8 @@ enum { PH_U = 0, PH_V = 1, PH_W = 2 };
 #define W_MAX                  ERPM_TO_WQ16(ERPM_MAX)
 #endif
 #define W_MIN_RUN              ERPM_TO_WQ16(ERPM_MIN_RUN)
+#define W_FLOOR_END            ERPM_TO_WQ16(2U * RUN_FLOOR_ERPM)
+#define FLOOR_K_Q8             ((int32_t)(((int64_t)START_I_MA * 256) / ((int32_t)ERPM_TO_WQ16(RUN_FLOOR_ERPM) >> 10)))
 #define W_OL_MAX               ERPM_TO_WQ16(START_OL_MAX_ERPM)
 #define ALIGN_SWEEP_TICKS      (MS_TO_TICKS(START_ALIGN_MS) / 3U)
 #define ALIGN_SWEEP_STEP_Q16   (0x40000000UL / ALIGN_SWEEP_TICKS)
@@ -99,6 +101,7 @@ typedef struct
     uint8_t bridge;     /* bridge on during that period                               */
     int16_t va_mv;      /* alpha / beta voltage applied in that period, after the     */
     int16_t vb_mv;      /* window stretching and clamping (observer input)            */
+    int16_t dv_mv;      /* voltage across the phase inductance in the sampled vector  */
 } sample_desc_t;
 
 typedef struct
@@ -296,7 +299,7 @@ volatile uint16_t foc_zero_selftest[2];
  *      [3] id  [4] iq (mA, as computed one period earlier)
  *      [5] vd  [6] vq (mV, commanded one period earlier)   [7] tick
  * The newest row is (foc_hist_n - 1) % FOC_HIST_LEN.
- * gdb: x/256hd foc_hist prints one period per line. */
+ * gdb: x/128hd foc_hist prints one period per line. */
 /* Log of the forced acceleration, one row every 2000 eRPM of forced speed
  * (0.1 s at 20 000 eRPM/s; same pace once the forced speed holds), cleared
  * at each start:
@@ -306,7 +309,7 @@ volatile uint16_t foc_zero_selftest[2];
  * and stays near zero when it does not. */
 #define FOC_RAMPLOG_LEN 8U
 volatile int16_t foc_ramplog[FOC_RAMPLOG_LEN][6];
-#define FOC_HIST_LEN 32U
+#define FOC_HIST_LEN 16U
 volatile int16_t  foc_hist[FOC_HIST_LEN][8];
 volatile uint16_t foc_hist_n;
 
@@ -664,6 +667,8 @@ RAMFUNC static void modulate(uint16_t theta, sample_desc_t *d)
         if (a > SHUNT_A_MAX_TICKS) a = SHUNT_A_MAX_TICKS;
         d->ph    = use_a ? hi : lo;
         d->neg   = use_a ? 0U : 1U;
+        /* sampled vector: the phase sits at +/- 2/3 Vbus, its mean is v[] */
+        d->dv_mv = (int16_t)((((int32_t)m.vbus_mv * 2 * 21845) >> 16) + (use_a ? -v[hi] : v[lo]));
         if (valid) m.mod_ph = d->ph;             /* last phase really read */
 
         /* both triggers open a sampling window that ENDS at the wanted
@@ -741,7 +746,7 @@ RAMFUNC static void control(uint16_t raw_a, uint16_t raw_b, uint8_t both_ok)
              * top of the period, free of the PWM ripple */
             int32_t ia_ma = raw_to_ma(raw_a);
             int32_t ib_ma = raw_to_ma(raw_b);
-            int32_t i     = (ia_ma + ib_ma) >> 1;
+            int32_t i     = ((ia_ma + ib_ma) >> 1) - (((int32_t)d->dv_mv * SHUNT_RAMP_COMP_Q10) >> 10);
             int32_t ud    = foc_abs(ia_ma - ib_ma);
 
             if (d->neg) i = -i;
@@ -1134,6 +1139,14 @@ RAMFUNC static void control(uint16_t raw_a, uint16_t raw_b, uint8_t both_ok)
             if (wcap > m.iq_cap_ma) wcap = m.iq_cap_ma;
         }
         target = m.iq_target_ma;
+        if (m.throttle != 0U)
+        {
+            /* low-speed floor, see RUN_FLOOR_ERPM */
+            int32_t fl = (((W_FLOOR_END - spd) >> 10) * FLOOR_K_Q8) >> 8;
+
+            if (fl > START_I_MA) fl = START_I_MA;
+            if (fl > target)     target = fl;
+        }
         if (target > wcap) target = wcap;
         if (m.reverse)
         {
