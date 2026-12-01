@@ -135,9 +135,15 @@
 /* 0.63662 = (65536 / 2 pi) / 16384: Q14 sine of the error -> angle units */
 #define PLL_KP_Q16               ((int32_t)(2.0 * PLL_ZETA * PLL_WN * PLL_DT * 0.63662 * 65536.0 + 0.5))
 #define PLL_KI_Q20               ((int32_t)(PLL_WN * PLL_WN * PLL_DT * PLL_DT * 0.63662 * 1048576.0 + 0.5))
-/* angle advance applied to the estimate, in quarter PWM periods: the
- * estimate is ~2.25 periods old when its voltage set becomes active */
-#define FOC_ANGLE_ADV_Q2         9
+/* angle advance applied to the estimate, in quarter PWM periods. The
+ * estimate made in the interrupt at the bottom of period k is the angle at
+ * that instant, and its voltage set is centred on the top of period k+1:
+ * 1.5 periods. Read on the board, 2026-12-01 (A2212, 12.5 V, no load): with
+ * 9 (2.25 periods) the d voltage grew as the square of the speed (270, 576,
+ * 1005 mV at 29 400, 44 200, 59 000 eRPM), a frame leading the rotor by
+ * 0.78 period (13 degrees at 59 000 eRPM); with 6 it reads 10 mV at
+ * 59 100 eRPM (m.run_vd_mv). */
+#define FOC_ANGLE_ADV_Q2         6
 /* age of the measured phase current, same unit: it is the one at the top
  * of the previous period, 2 periods before the middle of the period being
  * computed */

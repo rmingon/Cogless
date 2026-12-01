@@ -10,7 +10,14 @@ Experimental. Bench state on 2026-11-13, 12.4 V current-limited supply, unloaded
 - holds the 30 000 eRPM ceiling of the test build without overshoot, no fault, no missed sample;
 - the measurement pattern is loud at low speed (10 kHz tone) and costs current ripple on this 3 uH motor.
 
-Not validated yet: any load or propeller, speeds above the test ceiling, the RC throttle input on a running motor, a restart on a spinning rotor, a battery instead of the lab supply.
+Bench state on 2026-12-01, 12.5 V current-limited supply, unloaded A2212/10T 1400KV (now the default in `User/motor_params.h`), autorun test build with the ceiling raised step by step:
+
+- starts seven times out of seven, hand-off below 7 000 eRPM;
+- holds 29 400, 44 200, 59 100 and 73 600 eRPM for 10 s each, no fault, no missed sample. 73 600 eRPM takes 5.4 V on the q axis, the limit at this supply is about 5.9 V;
+- the angle advance was 0.75 period too long: the d voltage grew as the square of the speed (1005 mV at 59 000 eRPM). With `FOC_ANGLE_ADV_Q2 6` it reads 10 mV at 59 100 eRPM and 5 mV at 73 600 eRPM;
+- the RC input decodes the throttle tester (997 us at minimum); it has not driven the motor yet.
+
+Not validated yet: any load or propeller, speeds above 75 000 eRPM, the RC throttle input on a running motor, a restart on a spinning rotor, a battery instead of the lab supply.
 
 ## Architecture
 
