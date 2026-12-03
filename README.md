@@ -16,6 +16,10 @@
 </p>
 
 <p align="center">
+  <a href="https://www.tindie.com/products/rmingon/cogless-single-chip-open-source-brushless-esc/?ref=offsite_badges&utm_source=sellers_rmingon&utm_medium=badges&utm_campaign=badge_large"><img src="https://d2ss6ovg47m0r5.cloudfront.net/badges/tindie-larges.png" alt="I sell on Tindie" width="200" height="104"></a>
+</p>
+
+<p align="center">
   <img src="3d.png" alt="Cogless 3D render" width="720">
 </p>
 
@@ -130,6 +134,12 @@ The tables below describe the six-step firmware.
 |---|---|
 | Speed ceiling | About 80 000 eRPM at 48 kHz (≈ 11 400 rpm on a 14-pole motor), duty limited to about 83 % |
 | Load validation | Full-power behaviour under a propeller is still being characterised |
+
+## Get one
+
+Assembled and tested boards are available on **[Tindie](https://www.tindie.com/products/rmingon/cogless-single-chip-open-source-brushless-esc/)**, built in small batches: XT30 connector soldered, six-step firmware flashed, 470 µF bulk capacitor supplied loose. Motor wires are not included. When a batch is sold out, join the waitlist on the listing to be notified.
+
+You can also build your own: the Gerbers, BOM and placement files are in [`hardware/`](hardware/).
 
 ## Getting started
 
