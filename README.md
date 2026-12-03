@@ -29,12 +29,15 @@
 
 <p align="center">
   <a href="https://www.youtube.com/shorts/2QtRYSxL8hg">
-    <img src="https://img.youtube.com/vi/2QtRYSxL8hg/maxresdefault.jpg" alt="Cogless running a motor, video on YouTube" width="360">
+    <img src="https://img.youtube.com/vi/2QtRYSxL8hg/maxresdefault.jpg" alt="Cogless running a motor, video on YouTube" width="260">
   </a>
   <a href="https://www.youtube.com/shorts/hQFaziHegOI">
-    <img src="https://img.youtube.com/vi/hQFaziHegOI/maxresdefault.jpg" alt="Cogless running a bigger motor at speed, video on YouTube" width="360">
+    <img src="https://img.youtube.com/vi/hQFaziHegOI/maxresdefault.jpg" alt="Cogless running a bigger motor at speed, video on YouTube" width="260">
+  </a>
+  <a href="https://www.youtube.com/shorts/pLVOrpbyplE">
+    <img src="https://img.youtube.com/vi/pLVOrpbyplE/maxresdefault.jpg" alt="Cogless spinning a propeller on the bench, video on YouTube" width="260">
   </a><br>
-  <sub>▶ Watch the board run a motor, then a bigger one at speed, on YouTube</sub>
+  <sub>▶ Watch the board run a motor, then a bigger one at speed, then spin a propeller on the bench, on YouTube</sub>
 </p>
 
 ---
