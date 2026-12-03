@@ -20,7 +20,11 @@
 </p>
 
 <p align="center">
-  <img src="3d.png" alt="Cogless 3D render" width="720">
+  <img src="photo.jpg" alt="Assembled Cogless prototype with XT30, bulk capacitor and phase wires" height="420">
+  <img src="3d.png" alt="Cogless 3D render" height="420">
+</p>
+<p align="center">
+  <sub>Hand-built prototype and 3D render. On this board the orange wire repairs a torn-off SWIO programming pad.</sub>
 </p>
 
 <p align="center">
