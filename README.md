@@ -16,6 +16,15 @@
 </p>
 
 <p align="center">
+  <a href="https://certification.oshwa.org/fr000033.html">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/oshwa-certification-FR000033-white.svg">
+      <img src="docs/oshwa-certification-FR000033.svg" alt="Certified open source hardware, OSHWA UID FR000033" height="56">
+    </picture>
+  </a>
+</p>
+
+<p align="center">
   <a href="https://www.tindie.com/products/rmingon/cogless-single-chip-open-source-brushless-esc/?ref=offsite_badges&utm_source=sellers_rmingon&utm_medium=badges&utm_campaign=badge_large"><img src="https://d2ss6ovg47m0r5.cloudfront.net/badges/tindie-larges.png" alt="I sell on Tindie" width="200" height="104"></a>
 </p>
 
@@ -171,6 +180,7 @@ You can also build your own: the Gerbers, BOM and placement files are in [`hardw
 | [`LICENSE-HARDWARE`](LICENSE-HARDWARE) | CERN-OHL-S v2 |
 | [`LICENSE-FIRMWARE`](LICENSE-FIRMWARE) | GPL-3.0 |
 | [`LICENSE-COMMERCIAL.md`](LICENSE-COMMERCIAL.md) | Commercial licensing |
+| [`docs/`](docs/) | OSHWA certification mark (FR000033) |
 
 The CH32M007 datasheet and reference manual are available from [WCH](https://www.wch-ic.com/products/CH32M007.html).
 
@@ -187,6 +197,8 @@ Because Cogless is dual-licensed, a contribution can only be merged if you agree
 ## License
 
 Cogless is **dual-licensed**: open source under strong copyleft licences, or under a commercial licence.
+
+Cogless is [certified open source hardware](https://certification.oshwa.org/fr000033.html) by the Open Source Hardware Association, UID **FR000033**.
 
 | Part | Open-source licence |
 |---|---|
