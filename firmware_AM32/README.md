@@ -1,0 +1,88 @@
+# AM32 port for the Cogless ESC (CH32M007G8R6)
+
+Experimental port of [AM32](https://github.com/am32-firmware/AM32) to the Cogless board.
+
+**Status: it builds, it has never run on hardware.** Nothing here is validated on a motor. Read [First power-up](#first-power-up) before flashing.
+
+## What works on this board, and what does not
+
+| AM32 feature | On Cogless | Why |
+|---|---|---|
+| Six-step sensorless drive, complementary PWM, braking | Ported, untested | |
+| Back-EMF detection | By ADC, in step with the PWM | The board has no comparator on the phases, only three dividers on ADC inputs |
+| Servo PWM input (1000..2000 us) | Ported, untested | Edges time-stamped by EXTI on PA1 |
+| DShot, bidirectional DShot | No | PA1 has no usable timer capture: the TIM2 remaps that reach it take PA0, PA2 and PA3 away from the gate driver |
+| Bootloader, AM32 configurator | No | No AM32 bootloader exists for this chip. Settings are the compiled defaults |
+| Serial telemetry | No | No free UART pad |
+| Current, voltage and temperature limits | Ported, untested | Shunt through the internal PGA, battery divider, NTC |
+| Hardware over-current cut | Kept | CMP2 on the PGA output breaks TIM1 at about 66 A, as in the other Cogless firmwares |
+| Sine start | Compiles, untested | |
+
+DShot needs a board revision: the signal on PB3 (TIM2_CH2, remap 2) and a second look at the timers, since TIM2 is the only time base here.
+
+## How the port works
+
+The CH32M007 has one advanced timer (TIM1), one general purpose timer with a prescaler (TIM2), a timer without prescaler (TIM3, unused) and SysTick.
+
+| Resource | Use |
+|---|---|
+| TIM1 CH1..3 + CH1N..3N | PWM to the internal gate driver, 24 kHz by default, break input from CMP2 |
+| TIM1 CH4 (no pin) | Sampling point of the back-EMF. Its interrupt starts the ADC by software and runs from RAM |
+| TIM2 | Free running at 0.5 us per tick, never written. Interval timer (count minus an offset), commutation timer (compare channel 1), delays, input time stamps |
+| SysTick | 20 kHz AM32 routine, lower preemption level |
+| ADC, injected group | Floating phase, plus battery, shunt or NTC every seventh sample |
+| EXTI line 1 | Control input edges on PA1 |
+| Last flash page (0x0800F700) | Settings, same place as the six-step firmware |
+
+**Back-EMF "comparator".** The floating phase is sampled at the end of the OFF time (zero cross at 0 V) and at the end of the ON time (zero cross at half the bus voltage). Below about 34 kHz both points are used in each period, above that the longer one. The result is the comparator level AM32 reads. A zero cross seen between two samples is dated half way between them. Tunables are at the top of [Mcu/m007/Src/comparator.c](Mcu/m007/Src/comparator.c).
+
+**Phase outputs.** Each pin switches between the TIM1 alternate function and a plain output, as in the other AM32 ports. The driver inputs are always driven. A TIM1 break latches a fault: the bridge stays off until the throttle has been at zero for 500 ms.
+
+## Limits to keep in mind
+
+- PWM frequency: 24 kHz default. Above about 48 kHz the sampling windows are too short. Variable PWM frequency doubles the configured value at high speed, so leave it at 24 kHz when it is enabled.
+- Speed: one or two samples per PWM period bound the zero-cross resolution. Expect a ceiling well below what AM32 reaches with a real comparator. The number is not measured.
+- Each comparator level is a single ADC sample. The AM32 filter loops read the same sample again, they do not filter here.
+- Current reads zero below about 12 % duty (ON time too short for the shunt conversion).
+- Settings cannot be changed without rebuilding: edit the defaults in [Mcu/m007/Src/eeprom.c](Mcu/m007/Src/eeprom.c) (AM32 EEPROM layout, version 4).
+- LED: solid when armed, slow blink when waiting for a signal, fast blink on a hardware fault.
+
+## Files
+
+| Path | Origin |
+|---|---|
+| `Src/`, `Inc/` | AM32 commit `e4c5c23` (v2.22), unchanged except the two files below |
+| `Inc/targets.h` | Adds the `COGLESS_M007` target and the `MCU_CH32M007` block |
+| `Src/functions.c` | `delayMicros()` time base for this MCU |
+| `Mcu/m007/Src`, `Mcu/m007/Inc` | Written for this port: `board.h`, `peripherals`, `phaseouts`, `comparator`, `ADC`, `IO`, `eeprom`, interrupt handlers |
+| `Mcu/m007/Drivers`, `Mcu/m007/Startup`, `system_ch32v00X.*`, `ch32v00X_conf.h` | WCH SDK, same files as the other Cogless firmwares |
+| `Mcu/m007/Link.ld` | 0xF700 of flash for code, 2 KB stack |
+
+## Build
+
+Needs the RISC-V GCC 12 that ships with MounRiver Studio 2. On another system than macOS, pass the toolchain `bin` folder with `TOOLCHAIN=`.
+
+```sh
+make            # build/COGLESS_M007.elf, .hex, .bin
+make clean
+```
+
+Size: about 30 KB of flash, 3 KB of RAM plus the 2 KB stack.
+
+## First power-up
+
+Not done yet. When you do it:
+
+1. Current-limited lab supply (1 A or less to begin), no propeller, motor free to turn.
+2. Keep the CMP2 break enabled. Do not test with a build that removes it.
+3. Flash with a WCH-LinkE (OpenOCD bundled with MounRiver, run from its `bin` folder):
+   ```sh
+   ./openocd -f wch-riscv.cfg -c init -c halt -c "program <path>/build/COGLESS_M007.elf verify" -c wlink_reset_resume -c exit
+   ```
+4. Without a motor first: check the LED, the arming with a servo tester, and the six gate signals on a scope.
+5. Then with a motor at low throttle. Watch the supply current: a start that stalls or commutates at the wrong time shows up there first.
+6. Flash the six-step firmware back if the board goes back into use before this port is validated.
+
+## License
+
+This folder is a derivative of AM32 and is **GPL-3.0 only** ([LICENSE](LICENSE)). It is not available under the Cogless commercial licence. The WCH SDK files keep WCH's own terms.
