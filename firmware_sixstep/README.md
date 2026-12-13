@@ -9,7 +9,8 @@ Sensorless six-step (trapezoidal) BLDC controller for the Cogless ESC. MounRiver
 | `User/board.h` | Pin map and scaling constants, derived from `hardware/hardware.kicad_sch` |
 | `User/motor_config.h` | Tunables: PWM frequency, dead time, start ramp, current and voltage limits |
 | `User/motor.c` | 48 kHz control loop: TIM1 PWM to the internal gate driver, PGA current sense, BEMF zero-crossing commutation, protections |
-| `User/rc_input.c` | Servo PWM throttle capture on J2.3 (EXTI on PA1, TIM2 as time base) |
+| `User/rc_input.c` | Servo PWM throttle capture on J2.3 (EXTI on PA1, TIM2 as time base). Optional DShot300, see below |
+| `User/dshot_decode.c` | DShot300 frame from samples of the line |
 | `User/telemetry.c` | Text telemetry over the SDI debug wire, non-blocking |
 | `User/motor_tune.c` | Motor auto-detection, start-up adaptation, flash storage |
 | `User/main.c` | 1 ms scheduler: arming, derating, LED, watchdog |
@@ -107,8 +108,17 @@ LED: fast blinking during the tune, three long blinks when done. If the tune fai
 ## Limits of this version
 
 - The step is capped at 4 ticks with the dual-sample detector (6 below `ZC_ON_MIN_DUTY` or with `ZC_DUAL_SAMPLE 0`), so the electrical speed is limited to about 80 000 eRPM at 32 kHz and 120 000 eRPM at 48 kHz (about 17 000 rpm on a 14-pole motor). A proportional duty cap holds the speed just under that ceiling. The commutation still happens on a control tick, so at the ceiling its timing moves by up to half a tick (7.5 degrees). At 48 kHz the OFF-time sample limits the duty to about 83 %.
-- Servo PWM input only. DShot and the analog encoder input on PA1 are not implemented.
+- Servo PWM input by default. DShot300 is a build option that has not run on hardware (below). The analog encoder input on PA1 is not implemented.
 - No FOC yet: this is the six-step baseline to validate the hardware.
+
+## DShot300 input (option, not run on hardware)
+
+`RC_INPUT_DSHOT300 1` in `User/rc_input.h` replaces the servo PWM input by DShot300. The default build is unchanged: its code is identical to the one before the option existed.
+
+PA1 has no timer capture, so TIM3 paces two DMA channels (1 and 4) that copy the port A input register to RAM at 2.4 MHz, 8 samples per bit. A ring keeps the 53 us before the edge interrupt, which the control loop can delay; the interrupt freezes it and starts a one-shot capture of the rest of the frame. The main loop decodes the frame, checks the CRC and arms the next capture. Values 48..2047 map to throttle 0..1000, 0 and the commands 1..47 read as zero throttle. No bidirectional DShot.
+
+- The decoder is checked on a host model only. On the chip nothing is verified: that the TIM3 compare events reach DMA channels 1 and 4, and how many bus cycles the sampling takes from the 48 kHz control interrupt. First test with the bridge off and DShot300 frames on the input.
+- The `rc=` telemetry field shows the DShot value instead of a pulse width.
 
 ## Building outside MounRiver
 

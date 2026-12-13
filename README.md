@@ -63,6 +63,7 @@ The **WCH CH32M007G8R6** integrates on a single die everything the brain of an E
 | **Start-up** | Automatic motor detection and tuning, stored in flash |
 | **Protection** | Hardware over-current break, cycle-by-cycle current limit, voltage and thermal derating |
 | **Openness** | KiCad sources, fabrication outputs and firmware, dual-licensed |
+| **Coming next** | [AM32](https://github.com/am32-firmware/AM32) firmware and DShot300 input: both are written, bench validation is next |
 
 ## Hardware
 
@@ -107,12 +108,13 @@ The full KiCad project (schematic, routed board) and the fabrication outputs (BO
 
 ## Firmware
 
-Two firmwares share the board, each a MounRiver Studio 2 project with its own README covering the internals, the test modes and the bring-up notes:
+Two firmwares share the board, each a MounRiver Studio 2 project with its own README covering the internals, the test modes and the bring-up notes. A port of AM32 is on its way:
 
 | Firmware | Control | State |
 |---|---|---|
 | [`firmware_sixstep/`](firmware_sixstep/) ([README](firmware_sixstep/README.md)) | Six-step, back-EMF zero crossings | The reference firmware, described below |
 | [`firmware_FOC/`](firmware_FOC/) ([README](firmware_FOC/README.md)) | Field-oriented control, single shunt, flux observer | Experimental: starts and runs an unloaded motor on the bench, not validated under load |
+| [`firmware_AM32/`](firmware_AM32/) ([README](firmware_AM32/README.md)) | [AM32](https://github.com/am32-firmware/AM32) v2.22, back-EMF read by the ADC | Coming: it builds, it has not run on a motor yet. GPL-3.0 only |
 
 The tables below describe the six-step firmware.
 
@@ -127,7 +129,9 @@ The tables below describe the six-step firmware.
 | Start-up and arming tones | The motor itself is used as a speaker | Validated |
 | Servo PWM input | 1000 to 2000 µs on the control header | Implemented, bench validation pending |
 | Load test | Power stage under a real propeller or vehicle load | In progress |
-| DShot input, telemetry | Digital throttle protocol | DShot300 input written for [`firmware_FOC/`](firmware_FOC/) (build option) and [`firmware_AM32/`](firmware_AM32/), not run on hardware. Telemetry planned |
+| DShot300 input | Digital throttle protocol, decoded from DMA samples of the control pin | Coming: written for the three firmwares (build option `RC_INPUT_DSHOT300` in the six-step and FOC ones), bench validation pending |
+| AM32 firmware | The open-source ESC firmware, in [`firmware_AM32/`](firmware_AM32/) | Coming: builds, bench validation pending |
+| Telemetry | ESC data back to the flight controller | Planned |
 | Field-oriented control | Sinusoidal drive from the same hardware, in [`firmware_FOC/`](firmware_FOC/) | Experimental, bench only (unloaded motor, 20 kHz PWM) |
 
 ### Protections

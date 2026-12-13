@@ -836,6 +836,7 @@ int main(void)
         motor_state_t st;
         motor_fault_t f;
 
+        rc_poll();
         if (now == last_ms)
         {
             continue;             /* 1 ms scheduler */
