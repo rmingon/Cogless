@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Cogless-Commercial
  * Copyright (c) 2026 Ronan Mingon */
 /*
- * Cogless throttle tester: servo PWM generator for firmware_DShot bench tests.
+ * Cogless throttle tester: servo PWM generator for firmware_sixstep bench tests.
  *
  * The pulse is produced in hardware by Timer1 (fast PWM, 0.5 us resolution)
  * on D9, so serial traffic never jitters it. Output starts at 1000 us (zero
@@ -12,7 +12,7 @@
  * Optional: potentiometer wiper on A0 (ends on 5 V and GND),
  *           stop button between D2 and GND.
  *
- * Mapping (firmware_DShot rc_input.h): <= 1050 us is throttle 0 and the
+ * Mapping (firmware_sixstep rc_input.h): <= 1050 us is throttle 0 and the
  * arming level, >= 1950 us is 100 %, linear in between. Zero is sent as
  * 1000 us. The ESC arms after 1 s at zero and stops, then disarms, when no
  * pulse arrives for 100 ms.

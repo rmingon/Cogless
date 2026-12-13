@@ -1,6 +1,6 @@
 # Cogless ESC firmware, FOC
 
-Sensorless field-oriented control for the Cogless ESC (CH32M007G8R6: RISC-V RV32EmC core at 48 MHz, integrated 3-phase gate driver, one shunt, one PGA, one ADC). This is the FOC counterpart of the six-step firmware in `../firmware_DShot/`; both share the board definition (`User/board.h`) and the bring-up findings listed there.
+Sensorless field-oriented control for the Cogless ESC (CH32M007G8R6: RISC-V RV32EmC core at 48 MHz, integrated 3-phase gate driver, one shunt, one PGA, one ADC). This is the FOC counterpart of the six-step firmware in `../firmware_sixstep/`; both share the board definition (`User/board.h`) and the bring-up findings listed there.
 
 ## Status
 

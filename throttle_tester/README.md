@@ -1,6 +1,6 @@
 # Throttle tester
 
-Arduino Uno sketch (PlatformIO) that drives the servo PWM throttle input of `firmware_DShot` on the bench. Timer1 generates the pulse in hardware on D9 with a 0.5 µs resolution, so serial traffic does not add jitter.
+Arduino Uno sketch (PlatformIO) that drives the servo PWM throttle input of `firmware_sixstep` on the bench. Timer1 generates the pulse in hardware on D9 with a 0.5 µs resolution, so serial traffic does not add jitter.
 
 ## Wiring
 
@@ -39,7 +39,7 @@ The output is 1000 µs (zero) from power-up, and every setting is clamped to the
 
 ## Mapping
 
-It follows `firmware_DShot/User/rc_input.h`: 1050 µs or less is zero throttle and the arming level, 1950 µs or more is 100 %, linear in between. Zero is sent as 1000 µs. The frame rate is 50 Hz; `FRAME_US` in `platformio.ini` changes it.
+It follows `firmware_sixstep/User/rc_input.h`: 1050 µs or less is zero throttle and the arming level, 1950 µs or more is 100 %, linear in between. Zero is sent as 1000 µs. The frame rate is 50 Hz; `FRAME_US` in `platformio.ini` changes it.
 
 ## Arming
 

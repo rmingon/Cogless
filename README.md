@@ -111,7 +111,7 @@ Two firmwares share the board, each a MounRiver Studio 2 project with its own RE
 
 | Firmware | Control | State |
 |---|---|---|
-| [`firmware_DShot/`](firmware_DShot/) ([README](firmware_DShot/README.md)) | Six-step, back-EMF zero crossings | The reference firmware, described below |
+| [`firmware_sixstep/`](firmware_sixstep/) ([README](firmware_sixstep/README.md)) | Six-step, back-EMF zero crossings | The reference firmware, described below |
 | [`firmware_FOC/`](firmware_FOC/) ([README](firmware_FOC/README.md)) | Field-oriented control, single shunt, flux observer | Experimental: starts and runs an unloaded motor on the bench, not validated under load |
 
 The tables below describe the six-step firmware.
@@ -163,9 +163,9 @@ You can also build your own: the Gerbers, BOM and placement files are in [`hardw
 |---|---|
 | 1 | Order the board from the files in [`hardware/production/`](hardware/production/), or build it from the KiCad sources. |
 | 2 | Check that **JP1 is closed**. |
-| 3 | Open [`firmware_DShot/`](firmware_DShot/) in MounRiver Studio 2, build, and flash through a WCH-LinkE on SWIO, GND and 5 V. |
+| 3 | Open [`firmware_sixstep/`](firmware_sixstep/) in MounRiver Studio 2, build, and flash through a WCH-LinkE on SWIO, GND and 5 V. |
 | 4 | First power-up on a current-limited supply, motor fixed, **no propeller**. The ESC beeps, then tunes itself to the motor. |
-| 5 | Set the throttle source and limits in [`motor_config.h`](firmware_DShot/User/motor_config.h). |
+| 5 | Set the throttle source and limits in [`motor_config.h`](firmware_sixstep/User/motor_config.h). |
 
 ## Repository layout
 
@@ -173,8 +173,8 @@ You can also build your own: the Gerbers, BOM and placement files are in [`hardw
 |---|---|
 | [`hardware/`](hardware/) | KiCad 10 project: schematic, PCB |
 | [`hardware/production/`](hardware/production/) | Fabrication outputs: BOM, placement, netlist, Gerber archive |
-| [`firmware_DShot/`](firmware_DShot/) | Six-step firmware, MounRiver Studio 2 project |
-| [`firmware_DShot/User/`](firmware_DShot/User/) | Cogless firmware sources |
+| [`firmware_sixstep/`](firmware_sixstep/) | Six-step firmware, MounRiver Studio 2 project |
+| [`firmware_sixstep/User/`](firmware_sixstep/User/) | Cogless firmware sources |
 | [`firmware_FOC/`](firmware_FOC/) | Experimental FOC firmware, MounRiver Studio 2 project |
 | [`firmware_FOC/User/`](firmware_FOC/User/) | Cogless firmware sources |
 | [`firmware_AM32/`](firmware_AM32/) | Experimental [AM32](https://github.com/am32-firmware/AM32) port, GPL-3.0 only, not run on hardware |
@@ -212,7 +212,7 @@ Cogless is [certified open source hardware](https://certification.oshwa.org/fr00
 | Use, study, modify, build or sell Cogless, and publish your modified design files and firmware under the same licences | Open source, free of charge |
 | Ship a product based on Cogless without publishing your changes, or combine the firmware with proprietary code | [Commercial licence](LICENSE-COMMERCIAL.md) |
 
-**Third-party files.** The WCH SDK files in the `Core/`, `Peripheral/`, `Startup/` and `Debug/` folders of `firmware_DShot/` and `firmware_FOC/`, and the `system_ch32v00X.*`, `ch32v00X_it.*` and `ch32v00X_conf.h` files in `User/`, are copyright Nanjing Qinheng Microelectronics (WCH) and remain under WCH's own terms. They are not covered by the Cogless licences.
+**Third-party files.** The WCH SDK files in the `Core/`, `Peripheral/`, `Startup/` and `Debug/` folders of `firmware_sixstep/` and `firmware_FOC/`, and the `system_ch32v00X.*`, `ch32v00X_it.*` and `ch32v00X_conf.h` files in `User/`, are copyright Nanjing Qinheng Microelectronics (WCH) and remain under WCH's own terms. They are not covered by the Cogless licences.
 
 **AM32 port.** [`firmware_AM32/`](firmware_AM32/) is a derivative of [AM32](https://github.com/am32-firmware/AM32), copyright its contributors. Apart from the WCH SDK files in `Mcu/m007/`, the whole folder, including the files written for Cogless, is available under GPL-3.0 only. The commercial licence does not apply to it.
 
