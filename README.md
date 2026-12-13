@@ -127,7 +127,7 @@ The tables below describe the six-step firmware.
 | Start-up and arming tones | The motor itself is used as a speaker | Validated |
 | Servo PWM input | 1000 to 2000 µs on the control header | Implemented, bench validation pending |
 | Load test | Power stage under a real propeller or vehicle load | In progress |
-| DShot input, telemetry | Digital throttle protocol | Planned |
+| DShot input, telemetry | Digital throttle protocol | DShot300 input written for [`firmware_FOC/`](firmware_FOC/) (build option) and [`firmware_AM32/`](firmware_AM32/), not run on hardware. Telemetry planned |
 | Field-oriented control | Sinusoidal drive from the same hardware, in [`firmware_FOC/`](firmware_FOC/) | Experimental, bench only (unloaded motor, 20 kHz PWM) |
 
 ### Protections

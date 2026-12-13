@@ -251,6 +251,7 @@ int main(void)
         foc_state_t st;
         foc_fault_t f;
 
+        rc_poll();
         if (now == last_ms)
         {
             continue;             /* 1 ms scheduler */

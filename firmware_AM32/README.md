@@ -11,14 +11,15 @@ Experimental port of [AM32](https://github.com/am32-firmware/AM32) to the Cogles
 | Six-step sensorless drive, complementary PWM, braking | Ported, untested | |
 | Back-EMF detection | By ADC, in step with the PWM | The board has no comparator on the phases, only three dividers on ADC inputs |
 | Servo PWM input (1000..2000 us) | Ported, untested | Edges time-stamped by EXTI on PA1 |
-| DShot, bidirectional DShot | No | PA1 has no usable timer capture: the TIM2 remaps that reach it take PA0, PA2 and PA3 away from the gate driver |
+| DShot300 | Prototype, untested | PA1 has no usable timer capture (the TIM2 remaps that reach it take PA0, PA2 and PA3 away from the gate driver), so the line is sampled by DMA and decoded in software |
+| DShot150, DShot600, bidirectional DShot | No | Not written (150), sampling too fast for the bus (600), no way to answer on the pin (bidirectional) |
 | Bootloader, AM32 configurator | No | No AM32 bootloader exists for this chip. Settings are the compiled defaults |
 | Serial telemetry | No | No free UART pad |
 | Current, voltage and temperature limits | Ported, untested | Shunt through the internal PGA, battery divider, NTC |
 | Hardware over-current cut | Kept | CMP2 on the PGA output breaks TIM1 at about 66 A, as in the other Cogless firmwares |
 | Sine start | Compiles, untested | |
 
-DShot needs a board revision: the signal on PB3 (TIM2_CH2, remap 2) and a second look at the timers, since TIM2 is the only time base here.
+DShot600 and bidirectional DShot need a board revision: the signal on PB3 (TIM2_CH2, remap 2) and a second look at the timers, since TIM2 is the only time base here.
 
 ## How the port works
 
@@ -32,9 +33,12 @@ The CH32M007 has one advanced timer (TIM1), one general purpose timer with a pre
 | SysTick | 20 kHz AM32 routine, lower preemption level |
 | ADC, injected group | Floating phase, plus battery, shunt or NTC every seventh sample |
 | EXTI line 1 | Control input edges on PA1 |
+| TIM3 + DMA channels 1 and 4 | DShot300: PA1 sampled at 2.4 MHz, stopped once servo PWM is chosen |
 | Last flash page (0x0800F700) | Settings, same place as the six-step firmware |
 
 **Back-EMF "comparator".** The floating phase is sampled at the end of the OFF time (zero cross at 0 V) and at the end of the ON time (zero cross at half the bus voltage). Below about 34 kHz both points are used in each period, above that the longer one. The result is the comparator level AM32 reads. A zero cross seen between two samples is dated half way between them. Tunables are at the top of [Mcu/m007/Src/comparator.c](Mcu/m007/Src/comparator.c).
+
+**Control input.** The port chooses the protocol itself, then hands AM32 the edge times it expects. TIM3 paces two DMA channels that copy the port A input register to RAM, 8 samples per DShot300 bit: a ring keeps the 27 us before the first edge of a frame, the edge interrupt freezes it and starts a one-shot capture of the frame. The 20 kHz routine decodes it ([Mcu/m007/Src/dshot_decode.c](Mcu/m007/Src/dshot_decode.c)), checks the CRC, and arms the next capture. Three valid frames in a row select DShot. Three rising edges followed by a line held high select servo PWM, and the sampling stops. A servo pulse is accepted only if the line stays high between its two edges, so a DShot signal is never read as a pulse width.
 
 **Phase outputs.** Each pin switches between the TIM1 alternate function and a plain output, as in the other AM32 ports. The driver inputs are always driven. A TIM1 break latches a fault: the bridge stays off until the throttle has been at zero for 500 ms.
 
@@ -44,7 +48,8 @@ The CH32M007 has one advanced timer (TIM1), one general purpose timer with a pre
 - Speed: one or two samples per PWM period bound the zero-cross resolution. Expect a ceiling well below what AM32 reaches with a real comparator. The number is not measured.
 - Each comparator level is a single ADC sample. The AM32 filter loops read the same sample again, they do not filter here.
 - Current reads zero below about 12 % duty (ON time too short for the shunt conversion).
-- Settings cannot be changed without rebuilding: edit the defaults in [Mcu/m007/Src/eeprom.c](Mcu/m007/Src/eeprom.c) (AM32 EEPROM layout, version 4).
+- DShot300: the decoder is checked on a host model only (frames with a clock mismatch of 3 %, late edge interrupt, lost sample). On the chip, nothing is verified: that the TIM3 compare events reach DMA channels 1 and 4, and how many bus cycles the 2.4 MHz sampling takes from the motor interrupts. By design about one frame in two is decoded at 8 kHz frame rate, every frame at 4 kHz and below.
+- Settings cannot be changed without rebuilding: edit the defaults in [Mcu/m007/Src/eeprom.c](Mcu/m007/Src/eeprom.c) (AM32 EEPROM layout, version 4). The input type is automatic.
 - LED: solid when armed, slow blink when waiting for a signal, fast blink on a hardware fault.
 
 ## Files
@@ -54,7 +59,7 @@ The CH32M007 has one advanced timer (TIM1), one general purpose timer with a pre
 | `Src/`, `Inc/` | AM32 commit `e4c5c23` (v2.22), unchanged except the two files below |
 | `Inc/targets.h` | Adds the `COGLESS_M007` target and the `MCU_CH32M007` block |
 | `Src/functions.c` | `delayMicros()` time base for this MCU |
-| `Mcu/m007/Src`, `Mcu/m007/Inc` | Written for this port: `board.h`, `peripherals`, `phaseouts`, `comparator`, `ADC`, `IO`, `eeprom`, interrupt handlers |
+| `Mcu/m007/Src`, `Mcu/m007/Inc` | Written for this port: `board.h`, `peripherals`, `phaseouts`, `comparator`, `ADC`, `IO`, `dshot_decode`, `eeprom`, interrupt handlers |
 | `Mcu/m007/Drivers`, `Mcu/m007/Startup`, `system_ch32v00X.*`, `ch32v00X_conf.h` | WCH SDK, same files as the other Cogless firmwares |
 | `Mcu/m007/Link.ld` | 0xF700 of flash for code, 2 KB stack |
 
@@ -67,7 +72,7 @@ make            # build/COGLESS_M007.elf, .hex, .bin
 make clean
 ```
 
-Size: about 30 KB of flash, 3 KB of RAM plus the 2 KB stack.
+Size: about 32 KB of flash, 3.2 KB of RAM plus the 2 KB stack.
 
 ## First power-up
 
@@ -80,8 +85,9 @@ Not done yet. When you do it:
    ./openocd -f wch-riscv.cfg -c init -c halt -c "program <path>/build/COGLESS_M007.elf verify" -c wlink_reset_resume -c exit
    ```
 4. Without a motor first: check the LED, the arming with a servo tester, and the six gate signals on a scope.
-5. Then with a motor at low throttle. Watch the supply current: a start that stalls or commutates at the wrong time shows up there first.
-6. Flash the six-step firmware back if the board goes back into use before this port is validated.
+5. DShot300, still without a motor: with a flight controller on the input, `dshot_goodcounts` must climb in the debugger and `dshot_badcounts` stay near zero. If nothing is decoded, look at `samples[]` in `IO.c`: it must show the frame.
+6. Then with a motor at low throttle. Watch the supply current: a start that stalls or commutates at the wrong time shows up there first.
+7. Flash the six-step firmware back if the board goes back into use before this port is validated.
 
 ## License
 

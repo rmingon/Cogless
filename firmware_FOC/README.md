@@ -29,7 +29,8 @@ Not validated yet: any load or propeller, speeds above 75 000 eRPM, a restart on
 | `User/foc_config.h` | PWM, sampling windows, loop gains, start-up, limits, test switches |
 | `User/foc.c` | the control loop (TIM1 update interrupt) and the command/status API |
 | `User/foc_math.c` | 1024-entry sine table, integer square root |
-| `User/rc_input.c` | servo PWM throttle on PA1, EXTI + SysTick time base |
+| `User/rc_input.c` | servo PWM throttle on PA1, EXTI + SysTick time base. Optional DShot300, see below |
+| `User/dshot_decode.c` | DShot300 frame from samples of the line |
 | `User/telemetry.c` | SDI text output that gives up when no debugger listens |
 | `User/main.c` | 1 ms loop: arming, derating, LED, telemetry, watchdog |
 
@@ -89,6 +90,16 @@ Use a current-limited supply, no propeller, and read the bench values before tru
 2. **Sampling**: `foc_diag.sample_miss` and `phase_err` must stay at 0 while running; `sample_invalid` counts every other period while the measurement pattern runs, which is expected. `isr_max_ticks` must stay below `2 * PWM_PERIOD_TICKS` (2400; 1835 measured). With the rotor held in `ALIGN` the q voltage (`m.al_vq_min` / `al_vq_max`) must sit near 0 (-33 to -10 mV measured): if not, the two samples are not mirrored, trim `SHUNT_DOWN_SKEW_TICKS`, or `TIM2_SKEW_TICKS` from a scope.
 3. **Observer**: in `RUN`, `foc_diag.flux_err_q14` should hover near 0 and `foc_trace[]` (debugger) shows `theta_hat` against `theta_used`, `id`, `iq`.
 4. **Motor parameters**: L sets the current-loop gain, so it matters for the start: 8 uH entered for a 3 uH motor made the forced start unreliable. The ripple between the two samples of a vector gives it (`m.al_up_e` / `al_dn_e`: L = V dt / di). Wrong R or flux mostly shift the low-speed hand-off; adjust `START_HANDOFF_ERPM` upwards if the hand-off is rough.
+
+## DShot300 input (option, not run on hardware)
+
+`RC_INPUT_DSHOT300 1` in `User/rc_input.h` replaces the servo PWM input by DShot300. The default build is unchanged: its code is identical to the one before the option existed.
+
+PA1 has no timer capture, so TIM3 paces two DMA channels (1 and 4) that copy the port A input register to RAM at 2.4 MHz, 8 samples per bit. A ring keeps the 53 us before the edge interrupt, which the control loop can delay by 45 us; the interrupt freezes it and starts a one-shot capture of the rest of the frame. The main loop decodes the frame, checks the CRC and arms the next capture. Values 48..2047 map to throttle 0..1000, 0 and the commands 1..47 read as zero throttle. No bidirectional DShot.
+
+- It needs `FOC_TRACE_LEN 0`: the 272 sample bytes do not fit next to the trace.
+- The decoder is checked on a host model only. On the chip nothing is verified, and one point matters before any motor test: the DMA takes bus cycles from the control interrupt, which already uses most of the period. Flash with the bridge off, send DShot300 frames, and compare `isr=` and `ovr=` in the telemetry with and without the signal.
+- The `rc=` telemetry field shows the DShot value instead of a pulse width.
 
 ## Building outside MounRiver
 

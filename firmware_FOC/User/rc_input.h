@@ -24,9 +24,23 @@
 #define RC_TIMEOUT_MS         100U
 #define RC_ARM_TIME_MS        1000U    /* zero throttle held this long to arm   */
 
+/* 1: DShot300 instead of servo PWM. The line is sampled by DMA at 2.4 MHz,
+ * paced by TIM3 (DMA channels 1 and 4). Not run on hardware: the DMA takes
+ * bus cycles from the control interrupt, check isr_max with the bridge off
+ * before any motor test. No bidirectional DShot, commands 1..47 read as
+ * zero throttle. Needs FOC_TRACE_LEN 0: there is no RAM for both. */
+#ifndef RC_INPUT_DSHOT300
+#define RC_INPUT_DSHOT300     0
+#endif
+
 void     rc_init(void);
+#if RC_INPUT_DSHOT300
+void     rc_poll(void);               /* main loop, every pass          */
+#else
+#define  rc_poll()            ((void)0)
+#endif
 uint8_t  rc_valid(void);              /* pulses arriving, not timed out */
-uint16_t rc_pulse_us(void);           /* last accepted pulse width      */
+uint16_t rc_pulse_us(void);           /* last pulse width, or DShot value */
 uint16_t rc_throttle(void);           /* 0..1000, 0 when invalid        */
 
 #endif /* RC_INPUT_H */
