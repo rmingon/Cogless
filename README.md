@@ -177,6 +177,7 @@ You can also build your own: the Gerbers, BOM and placement files are in [`hardw
 | [`firmware_DShot/User/`](firmware_DShot/User/) | Cogless firmware sources |
 | [`firmware_FOC/`](firmware_FOC/) | Experimental FOC firmware, MounRiver Studio 2 project |
 | [`firmware_FOC/User/`](firmware_FOC/User/) | Cogless firmware sources |
+| [`firmware_AM32/`](firmware_AM32/) | Experimental [AM32](https://github.com/am32-firmware/AM32) port, GPL-3.0 only, not run on hardware |
 | [`LICENSE-HARDWARE`](LICENSE-HARDWARE) | CERN-OHL-S v2 |
 | [`LICENSE-FIRMWARE`](LICENSE-FIRMWARE) | GPL-3.0 |
 | [`LICENSE-COMMERCIAL.md`](LICENSE-COMMERCIAL.md) | Commercial licensing |
@@ -204,6 +205,7 @@ Cogless is [certified open source hardware](https://certification.oshwa.org/fr00
 |---|---|
 | **Hardware**: everything under [`hardware/`](hardware/) | [CERN-OHL-S v2](LICENSE-HARDWARE) |
 | **Firmware**: the files written for Cogless, marked with the Cogless SPDX header | [GPL-3.0-only](LICENSE-FIRMWARE) |
+| **AM32 port**: everything under [`firmware_AM32/`](firmware_AM32/), except the WCH SDK files | [GPL-3.0-only](firmware_AM32/LICENSE), no commercial licence |
 
 | You want to | Licence |
 |---|---|
@@ -211,5 +213,7 @@ Cogless is [certified open source hardware](https://certification.oshwa.org/fr00
 | Ship a product based on Cogless without publishing your changes, or combine the firmware with proprietary code | [Commercial licence](LICENSE-COMMERCIAL.md) |
 
 **Third-party files.** The WCH SDK files in the `Core/`, `Peripheral/`, `Startup/` and `Debug/` folders of `firmware_DShot/` and `firmware_FOC/`, and the `system_ch32v00X.*`, `ch32v00X_it.*` and `ch32v00X_conf.h` files in `User/`, are copyright Nanjing Qinheng Microelectronics (WCH) and remain under WCH's own terms. They are not covered by the Cogless licences.
+
+**AM32 port.** [`firmware_AM32/`](firmware_AM32/) is a derivative of [AM32](https://github.com/am32-firmware/AM32), copyright its contributors. Apart from the WCH SDK files in `Mcu/m007/`, the whole folder, including the files written for Cogless, is available under GPL-3.0 only. The commercial licence does not apply to it.
 
 <p align="center"><sub>Copyright © 2026 Ronan Mingon</sub></p>
