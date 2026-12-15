@@ -2,6 +2,8 @@
 /* Clocks, GPIO, timers, shunt amplifier and watchdog. */
 #include "peripherals.h"
 
+#include <string.h>
+
 #include "ADC.h"
 #include "board.h"
 #include "common.h"
@@ -206,6 +208,84 @@ void MX_IWDG_Init(void)
     IWDG->CTLR = 0xCCCC;
 }
 
+/* 1: run figures kept for the debugger across a reset, read them motor stopped */
+#ifndef BENCH_DIAG
+#define BENCH_DIAG 0
+#endif
+
+#if BENCH_DIAG
+extern volatile uint32_t zero_crosses;
+extern volatile uint16_t duty_cycle;
+extern uint16_t battery_voltage;
+extern uint8_t bemf_timeout_happened;
+
+#define BENCH_MAGIC 0xB5C40001u
+
+__attribute__((section(".noinit"))) volatile struct {
+    uint32_t magic;
+    uint16_t boots;
+    uint32_t run_ms;
+    uint32_t zc_max;
+    uint16_t erpm_max; /* AM32 unit: 100 eRPM */
+    uint16_t duty_max;
+    uint16_t volts_min; /* 10 mV */
+    int16_t current_max; /* 10 mA */
+    uint16_t breaks;
+    uint16_t starts;
+    uint16_t last_erpm; /* at the end of the last run */
+    uint16_t last_duty;
+    uint16_t last_input;
+    uint8_t bemf_timeouts;
+} bench;
+
+static void benchDiag(void)
+{
+    static uint8_t was_running, was_fault, booted;
+
+    if (!booted) {
+        booted = 1;
+        if (bench.magic != BENCH_MAGIC) {
+            memset((void*)&bench, 0, sizeof(bench));
+            bench.magic = BENCH_MAGIC;
+            bench.volts_min = 0xFFFF;
+        }
+        bench.boots++;
+    }
+    if (hw_fault && !was_fault) {
+        bench.breaks++;
+    }
+    was_fault = hw_fault;
+    if (bemf_timeout_happened > bench.bemf_timeouts) {
+        bench.bemf_timeouts = bemf_timeout_happened;
+    }
+    if (running) {
+        if (!was_running) {
+            bench.starts++;
+        }
+        bench.run_ms++;
+        if (e_rpm > bench.erpm_max) {
+            bench.erpm_max = e_rpm;
+        }
+        if (zero_crosses > bench.zc_max) {
+            bench.zc_max = zero_crosses;
+        }
+        if (duty_cycle > bench.duty_max) {
+            bench.duty_max = duty_cycle;
+        }
+        if (battery_voltage < bench.volts_min) {
+            bench.volts_min = battery_voltage;
+        }
+        if (actual_current > bench.current_max) {
+            bench.current_max = actual_current;
+        }
+        bench.last_erpm = e_rpm;
+        bench.last_duty = duty_cycle;
+        bench.last_input = adjusted_input;
+    }
+    was_running = running;
+}
+#endif
+
 /* 1 kHz: status LED, recovery from a break */
 void m007_housekeeping(void)
 {
@@ -213,6 +293,9 @@ void m007_housekeeping(void)
     static uint16_t idle_ms;
 
     ms++;
+#if BENCH_DIAG
+    benchDiag();
+#endif
     if (hw_fault) {
         // re-arm after half a second at zero throttle
         if (adjusted_input == 0 && !running) {
