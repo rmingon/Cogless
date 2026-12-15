@@ -89,7 +89,7 @@ Three firmwares run on the same board. The table gives the state of each on the 
 | Role | Reference firmware, flashed on the boards sold | Experimental | Experimental |
 | Motor drive | Runs motors on the bench, with and without a propeller | Unloaded motor only, up to 75 000 eRPM | Builds, not run on a motor yet |
 | Servo PWM input | Validated | Validated | Written, not run |
-| DShot300 input | Not validated: runs at steady throttle and on ramps, a throttle step stops or restarts the ESC | Validated | Written, not run |
+| DShot300 input | Not validated: runs at steady throttle and on ramps, a throttle step stops or restarts the ESC | Validated | Decodes on the board with the bridge held off, not run with a motor |
 | Motor auto-tune | Validated | No: motor parameters are compiled in | No: AM32 defaults are compiled in |
 | Telemetry to the flight controller | Planned | Planned | Planned |
 
@@ -194,7 +194,7 @@ DShot300 on the bench, with one frame per millisecond and an unloaded motor:
 
 - **FOC firmware**: 60 s at 62 000 eRPM with no fault, no lost control tick and no wrong value accepted. About 1 % of the frames are rejected by the CRC check.
 - **Six-step firmware**: the frames are decoded (one rejected out of 25 000) and the motor follows ramps to 30 % throttle. A step from zero to 20 % stopped or restarted the ESC three times out of three, where the same step passes in servo PWM. The cause is not found: use servo PWM with this firmware.
-- **AM32 port**: not run.
+- **AM32 port**: with the bridge held off, the port selects DShot, arms, reads the exact value, rejects no frame out of 28 000 and disarms when the signal is cut. It has not driven a motor.
 
 [`throttle_tester/`](throttle_tester/) is an Arduino Uno sketch that generates either signal on the bench, with a throttle limit, ramps, staircases and a failsafe test.
 

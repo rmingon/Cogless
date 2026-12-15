@@ -2,7 +2,7 @@
 
 Experimental port of [AM32](https://github.com/am32-firmware/AM32) to the Cogless board.
 
-**Status: it builds, it has never run on hardware.** Nothing here is validated on a motor. Read [First power-up](#first-power-up) before flashing.
+**Status: it runs on the board with the bridge held off, it has never driven a motor.** The control input is checked that way (DShot300 detection, decoding, arming, signal loss). Nothing is validated on a motor. Read [First power-up](#first-power-up) before flashing.
 
 ## What works on this board, and what does not
 
@@ -11,7 +11,7 @@ Experimental port of [AM32](https://github.com/am32-firmware/AM32) to the Cogles
 | Six-step sensorless drive, complementary PWM, braking | Ported, untested | |
 | Back-EMF detection | By ADC, in step with the PWM | The board has no comparator on the phases, only three dividers on ADC inputs |
 | Servo PWM input (1000..2000 us) | Ported, untested | Edges time-stamped by EXTI on PA1 |
-| DShot300 | Prototype, untested | PA1 has no usable timer capture (the TIM2 remaps that reach it take PA0, PA2 and PA3 away from the gate driver), so the line is sampled by DMA and decoded in software |
+| DShot300 | Decodes on the board, bridge off. Not run with a motor | PA1 has no usable timer capture (the TIM2 remaps that reach it take PA0, PA2 and PA3 away from the gate driver), so the line is sampled by DMA and decoded in software |
 | DShot150, DShot600, bidirectional DShot | No | Not written (150), sampling too fast for the bus (600), no way to answer on the pin (bidirectional) |
 | Bootloader, AM32 configurator | No | No AM32 bootloader exists for this chip. Settings are the compiled defaults |
 | Serial telemetry | No | No free UART pad |
@@ -48,7 +48,7 @@ The CH32M007 has one advanced timer (TIM1), one general purpose timer with a pre
 - Speed: one or two samples per PWM period bound the zero-cross resolution. Expect a ceiling well below what AM32 reaches with a real comparator. The number is not measured.
 - Each comparator level is a single ADC sample. The AM32 filter loops read the same sample again, they do not filter here.
 - Current reads zero below about 12 % duty (ON time too short for the shunt conversion).
-- DShot300: the same capture and decoder run on the bench with `firmware_FOC` (see its README), not with this port. Open here: how many bus cycles the 2 MHz sampling takes from the motor interrupts. By design about one frame in two is decoded at 8 kHz frame rate, every frame at 4 kHz and below.
+- DShot300: on the board with the bridge off (`BRIDGE_OFF_TEST`) and one frame per millisecond, the port selects DShot, arms at zero throttle, hands AM32 the exact value (648 read for 648 sent), rejects no frame out of 28 000, disarms when the signal is cut and arms again when it returns. The same capture and decoder run a motor with `firmware_FOC` (see its README), not with this port. Open here: how many bus cycles the 2 MHz sampling takes from the motor interrupts. By design about one frame in two is decoded at 8 kHz frame rate, every frame at 4 kHz and below.
 - Settings cannot be changed without rebuilding: edit the defaults in [Mcu/m007/Src/eeprom.c](Mcu/m007/Src/eeprom.c) (AM32 EEPROM layout, version 4). The input type is automatic.
 - LED: solid when armed, slow blink when waiting for a signal, fast blink on a hardware fault.
 
@@ -74,9 +74,11 @@ make clean
 
 Size: about 32 KB of flash, 3.2 KB of RAM plus the 2 KB stack.
 
+`make EXTRA=-DBRIDGE_OFF_TEST=1` builds a test firmware that keeps the six FETs off whatever AM32 asks: the input, the measurements and the arming can be checked with a motor connected.
+
 ## First power-up
 
-Not done yet. When you do it:
+Done with the bridge off only (steps 3 and 5, on a 3S battery: battery voltage and temperature read right, TIM1 runs at 24 kHz with a 625 ns dead time and the break enabled). The motor steps are not done. When you do them:
 
 1. Current-limited lab supply (1 A or less to begin), no propeller, motor free to turn.
 2. Keep the CMP2 break enabled. Do not test with a build that removes it.

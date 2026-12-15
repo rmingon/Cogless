@@ -8,6 +8,12 @@
 
 volatile uint8_t bridge_six_step;
 
+/* 1: the six FETs stay off, for input tests with a motor connected */
+#ifndef BRIDGE_OFF_TEST
+#define BRIDGE_OFF_TEST 0
+#endif
+#define BRIDGE_BLOCKED (hw_fault || BRIDGE_OFF_TEST)
+
 static inline void pinMode(GPIO_TypeDef* port, uint32_t pos, uint32_t mode)
 {
     port->CFGLR = (port->CFGLR & ~(0xFu << (pos * 4u))) | (mode << (pos * 4u));
@@ -74,7 +80,7 @@ void allOff(void)
 
 void comStep(int newStep)
 {
-    if (hw_fault) {
+    if (BRIDGE_BLOCKED) {
         allOff();
         return;
     }
@@ -118,7 +124,7 @@ void comStep(int newStep)
 void fullBrake(void)
 {
     bridge_six_step = 0;
-    if (hw_fault) {
+    if (BRIDGE_BLOCKED) {
         allOff();
         return;
     }
@@ -130,7 +136,7 @@ void fullBrake(void)
 void allpwm(void)
 {
     bridge_six_step = 0;
-    if (hw_fault) {
+    if (BRIDGE_BLOCKED) {
         allOff();
         return;
     }
@@ -142,7 +148,7 @@ void allpwm(void)
 void proportionalBrake(void)
 {
     bridge_six_step = 0;
-    if (hw_fault) {
+    if (BRIDGE_BLOCKED) {
         allOff();
         return;
     }
@@ -154,7 +160,7 @@ void proportionalBrake(void)
 void twoChannelForward(void)
 {
     bridge_six_step = 0;
-    if (hw_fault) {
+    if (BRIDGE_BLOCKED) {
         allOff();
         return;
     }
@@ -166,7 +172,7 @@ void twoChannelForward(void)
 void twoChannelReverse(void)
 {
     bridge_six_step = 0;
-    if (hw_fault) {
+    if (BRIDGE_BLOCKED) {
         allOff();
         return;
     }

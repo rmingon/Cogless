@@ -23,7 +23,7 @@ INC := -IInc -I$(MCU_DIR)/Inc -I$(DRV_DIR)/Core -I$(DRV_DIR)/Peripheral/inc
 ARCH   := -march=rv32ec_zmmul -mabi=ilp32e -msmall-data-limit=8 -mno-save-restore
 CFLAGS := $(ARCH) -O2 -g -fsigned-char -ffunction-sections -fdata-sections -fno-common \
           -fsingle-precision-constant -Wall -Wundef \
-          -D$(TARGET) -DUSE_MAKE $(INC)
+          -D$(TARGET) -DUSE_MAKE $(INC) $(EXTRA)
 LDFLAGS := $(ARCH) -T $(MCU_DIR)/Link.ld -nostartfiles -Wl,--gc-sections \
            -Wl,-Map,$(BUILD)/$(TARGET).map --specs=nano.specs --specs=nosys.specs
 
