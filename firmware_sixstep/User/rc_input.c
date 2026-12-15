@@ -18,23 +18,30 @@ static volatile uint8_t  rc_seen;
 #include "dshot_decode.h"
 
 #define TIM3_CC3DE  0x0800U
-#define TIM3_CC4DE  0x1000U
-#define RING_CFG    (DMA_CFGR1_PSIZE_1 | DMA_CFGR1_MINC | DMA_CFGR1_CIRC | DMA_CFGR1_PL_1)
-#define SHOT_CFG    (DMA_CFGR1_PSIZE_1 | DMA_CFGR1_MINC | DMA_CFGR1_PL_1)
+#define RING_CFG    (DMA_CFGR1_PSIZE_1 | DMA_CFGR1_MINC | DMA_CFGR1_CIRC)
+#define PASS_CFG    (DMA_CFGR1_PSIZE_1 | DMA_CFGR1_CIRC)    /* one byte, for ever */
+#define COUNT_CFG   (DMA_CFGR1_PSIZE_1)                     /* stops at the end   */
 
 enum { CAP_PRIME = 0, CAP_WAIT, CAP_RUN };
 
-/* A ring keeps the samples before the edge interrupt, which the control
- * loop delays; a second channel takes the rest of the frame. */
-static uint8_t samples[DSHOT_PRE + DSHOT_POST];
+/* TIM3 compare 3 requests DMA channels 1, 2 and 3 in turn at each match and
+ * waits for each of them: the three must be enabled for the sampling to run.
+ * Channel 1 fills the ring, channels 2 and 3 copy one byte to sink. At the
+ * edge interrupt channel 2 becomes a countdown of DSHOT_POST transfers: once
+ * it is over the chain stalls and the ring holds the frame. */
+static uint8_t samples[DSHOT_RING];
+static uint8_t sink;
+static uint8_t prime_pos;
 static volatile uint8_t cap_state;
+volatile uint16_t dshot_good, dshot_bad;    /* frames decoded, frames rejected (debugger) */
 
 void EXTI7_0_IRQHandler(void) __attribute__((interrupt("WCH-Interrupt-fast")));
 
 void EXTI7_0_IRQHandler(void)
 {
-    DMA1_Channel1->CFGR = RING_CFG;                     /* freeze the ring */
-    DMA1_Channel4->CFGR = SHOT_CFG | DMA_CFGR1_EN;      /* take the frame  */
+    DMA1_Channel2->CFGR = 0;
+    DMA1_Channel2->CNTR = DSHOT_POST;
+    DMA1_Channel2->CFGR = COUNT_CFG | DMA_CFGR1_EN;
     EXTI->INTENR = 0;
     EXTI->INTFR  = 0xFF;
     cap_state = CAP_RUN;
@@ -42,17 +49,15 @@ void EXTI7_0_IRQHandler(void)
 
 static uint8_t ring_pos(void)
 {
-    return (uint8_t)((DSHOT_PRE - DMA1_Channel1->CNTR) & (DSHOT_PRE - 1U));
+    return (uint8_t)(DSHOT_RING - DMA1_Channel1->CNTR);
 }
 
 static void capture_prime(void)
 {
-    DMA1_Channel1->CFGR = RING_CFG;
-    DMA1_Channel4->CFGR = SHOT_CFG;
-    DMA1_Channel1->CNTR = DSHOT_PRE;
-    DMA1_Channel4->CNTR = DSHOT_POST;
-    DMA1->INTFCR = DMA_CTCIF1;
-    DMA1_Channel1->CFGR = RING_CFG | DMA_CFGR1_EN;
+    prime_pos = ring_pos();
+    DMA1_Channel2->CFGR = 0;
+    DMA1_Channel2->CNTR = 1;
+    DMA1_Channel2->CFGR = PASS_CFG | DMA_CFGR1_EN;      /* sampling runs */
     cap_state = CAP_PRIME;
 }
 
@@ -62,8 +67,10 @@ void rc_poll(void)
 
     if (cap_state == CAP_PRIME)
     {
-        /* ring full and line idle: wait for the first edge of a frame */
-        if ((DMA1->INTFR & DMA_TCIF1) && dshotRingIdle(samples, ring_pos()))
+        uint8_t pos = ring_pos();
+
+        /* new samples and line idle: wait for the first edge of a frame */
+        if ((uint8_t)(pos - prime_pos) >= 2U * DSHOT_IDLE && dshotRingIdle(samples, pos))
         {
             EXTI->INTFR  = BOARD_RC_EXTI_LINE;
             cap_state    = CAP_WAIT;
@@ -71,7 +78,7 @@ void rc_poll(void)
         }
         return;
     }
-    if (cap_state != CAP_RUN || DMA1_Channel4->CNTR != 0U)
+    if (cap_state != CAP_RUN || DMA1_Channel2->CNTR != 0U)
     {
         return;
     }
@@ -80,6 +87,11 @@ void rc_poll(void)
         rc_pulse   = (uint16_t)(frame >> 5);            /* 11-bit value */
         rc_last_ms = motor_millis();
         rc_seen    = 1;
+        dshot_good++;
+    }
+    else
+    {
+        dshot_bad++;
     }
     capture_prime();
 }
@@ -98,17 +110,20 @@ void rc_init(void)
     GPIO_Init(BOARD_RC_PORT, &g);
 
     DMA1_Channel1->CFGR  = 0;
-    DMA1_Channel4->CFGR  = 0;
+    DMA1_Channel2->CFGR  = 0;
+    DMA1_Channel3->CFGR  = 0;
     DMA1_Channel1->PADDR = (uint32_t)&BOARD_RC_PORT->INDR;
     DMA1_Channel1->MADDR = (uint32_t)samples;
-    DMA1_Channel4->PADDR = (uint32_t)&BOARD_RC_PORT->INDR;
-    DMA1_Channel4->MADDR = (uint32_t)&samples[DSHOT_PRE];
-    /* compare 3 paces DMA channel 1, compare 4 paces channel 4, same instant */
+    DMA1_Channel1->CNTR  = DSHOT_RING;
+    DMA1_Channel2->PADDR = (uint32_t)&BOARD_RC_PORT->INDR;
+    DMA1_Channel2->MADDR = (uint32_t)&sink;
+    DMA1_Channel3->PADDR = (uint32_t)&BOARD_RC_PORT->INDR;
+    DMA1_Channel3->MADDR = (uint32_t)&sink;
+    DMA1_Channel3->CNTR  = 1;
     TIM3->TIM3_CTLR      = 0;
     TIM3->TIM3_ATRLR     = DSHOT_SAMPLE_TICKS - 1U;
     TIM3->TIM3_CH3CVR    = DSHOT_SAMPLE_TICKS / 2U;
-    TIM3->TIM3_CH4CVR    = DSHOT_SAMPLE_TICKS / 2U;
-    TIM3->TIM3_DMAINTENR = TIM3_CC3DE | TIM3_CC4DE;
+    TIM3->TIM3_DMAINTENR = TIM3_CC3DE;
     TIM3->TIM3_CTLR      = TIM_CEN;
 
     /* EXTI line 1 on PA1, rising edge, enabled by rc_poll() */
@@ -116,8 +131,12 @@ void rc_init(void)
     EXTI->INTENR = 0;
     EXTI->FTENR  = 0;
     EXTI->RTENR  = BOARD_RC_EXTI_LINE;
-    NVIC_SetPriority(EXTI7_0_IRQn, 0x80);
+    /* same level as the control interrupt: preempted between its writes to
+     * channel 2, the handler would leave the sampling stalled */
+    NVIC_SetPriority(EXTI7_0_IRQn, 0x40);
     NVIC_EnableIRQ(EXTI7_0_IRQn);
+    DMA1_Channel1->CFGR = RING_CFG | DMA_CFGR1_EN;
+    DMA1_Channel3->CFGR = PASS_CFG | DMA_CFGR1_EN;
     capture_prime();
 }
 

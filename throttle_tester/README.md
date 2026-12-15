@@ -2,6 +2,8 @@
 
 Arduino Uno sketch (PlatformIO) that drives the servo PWM throttle input of `firmware_sixstep` on the bench. Timer1 generates the pulse in hardware on D9 with a 0.5 µs resolution, so serial traffic does not add jitter.
 
+A second build of the same sketch (`uno_dshot`) sends DShot300 frames on D9 instead, for a firmware built with `RC_INPUT_DSHOT300`.
+
 ## Wiring
 
 | Uno | ESC | Note |
@@ -36,6 +38,14 @@ Commands, followed by Enter:
 | `?` | Help and status |
 
 The output is 1000 µs (zero) from power-up, and every setting is clamped to the limit.
+
+## DShot300
+
+```sh
+pio run -e uno_dshot -t upload
+```
+
+One frame per millisecond (`-DFRAME_US=500` for 2 kHz), sent from the Timer1 interrupt with interrupts off: 3.31 µs per bit, 1.25 µs high for a 0 and 2.5 µs for a 1, counted in CPU cycles at 16 MHz. The commands are the same. Zero throttle is sent as the value 0 (motor stop), the rest of the range as 48 to 2047, and the status shows the value sent. `u` still takes the equivalent servo width. The telemetry bit is always 0.
 
 ## Mapping
 

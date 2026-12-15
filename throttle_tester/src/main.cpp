@@ -7,6 +7,11 @@
  * on D9, so serial traffic never jitters it. Output starts at 1000 us (zero
  * throttle) and every throttle setting is capped by a limit (30 % at boot).
  *
+ * Built with -DDSHOT300 (env uno_dshot), D9 carries DShot300 frames instead,
+ * one per FRAME_US, bit-banged from the Timer1 interrupt. The commands and
+ * the internal 1000..2000 us scale are the same: 1050 us or less is sent as
+ * 0 (motor stop), 1050..1950 us as 48..2047.
+ *
  * Wiring: D9 -> ESC J2 signal, GND -> ESC J2 GND. Leave the J2 5 V pin
  * unconnected (the ESC drives it from its own regulator).
  * Optional: potentiometer wiper on A0 (ends on 5 V and GND),
@@ -22,7 +27,11 @@
 #include <util/atomic.h>
 
 #ifndef FRAME_US
+#ifdef DSHOT300
+#define FRAME_US 1000U            /* 1 kHz */
+#else
 #define FRAME_US 20000U           /* 50 Hz */
+#endif
 #endif
 
 #define PIN_OUT   9               /* OC1A, fixed by the hardware timer */
@@ -39,7 +48,11 @@
 #define POT_PERIOD_MS   10U
 #define POT_PRINT_MS    250U
 
-#if FRAME_US < 2500U || FRAME_US > 32000U
+#ifdef DSHOT300
+#if FRAME_US < 250U || FRAME_US > 32000U
+#error "FRAME_US must be 250..32000 (a frame lasts 53 us, 16-bit timer at 0.5 us)"
+#endif
+#elif FRAME_US < 2500U || FRAME_US > 32000U
 #error "FRAME_US must be 2500..32000 (pulse up to 2 ms, 16-bit timer at 0.5 us)"
 #endif
 
@@ -48,7 +61,7 @@ enum Mode { MODE_HOLD, MODE_RAMP, MODE_STAIRS, MODE_POT };
 static Mode     mode        = MODE_HOLD;
 static uint16_t limit_pm    = LIMIT_BOOT_PM;
 static uint16_t out_us      = US_ZERO;
-static bool     signal_on   = true;
+static volatile bool signal_on = true;
 
 static uint16_t ramp_from_us, ramp_to_us;
 static uint32_t ramp_t0, ramp_ms;
@@ -84,12 +97,76 @@ static uint16_t us_to_pm(uint16_t us)
 
 static uint16_t limit_us(void) { return pm_to_us(limit_pm); }
 
+#ifdef DSHOT300
+
+static volatile uint16_t dshot_frame;     /* value, telemetry bit, checksum */
+
+static uint16_t us_to_dshot(uint16_t us)
+{
+    if (us <= US_LOW) return 0;
+    if (us >= US_HIGH) return 2047;
+    return (uint16_t)(48U + ((uint32_t)(us - US_LOW) * 1999U + (US_HIGH - US_LOW) / 2U)
+                            / (US_HIGH - US_LOW));
+}
+
+static void write_pulse(uint16_t us)
+{
+    uint16_t v = (uint16_t)(us_to_dshot(us) << 1);          /* telemetry bit 0 */
+    uint16_t f = (uint16_t)((v << 4) | ((v ^ (v >> 4) ^ (v >> 8)) & 0x0FU));
+    ATOMIC_BLOCK(ATOMIC_RESTORESTATE) { dshot_frame = f; }
+}
+
+/* 16 bits, MSB first, interrupts off. Cycle counted at 16 MHz: bit 53 cycles
+ * (3.31 us), high 20 cycles (1.25 us) for a 0 and 40 cycles (2.5 us) for a 1. */
+static void dshot_send(uint16_t frame)
+{
+    uint8_t bits = 16, d = 0;
+    asm volatile(
+        "1:  sbi  %[port], %[pin]  \n"    /* high at cycle 0            */
+        "    lsl  %A[f]            \n"
+        "    rol  %B[f]            \n"
+        "    brcs 2f               \n"
+        "    ldi  %[d], 5          \n"    /* bit 0: cycle 3, wait 15    */
+        "5:  dec  %[d]             \n"
+        "    brne 5b               \n"
+        "    cbi  %[port], %[pin]  \n"    /* low at cycle 20            */
+        "    ldi  %[d], 6          \n"    /* wait 20                    */
+        "6:  dec  %[d]             \n"
+        "    brne 6b               \n"
+        "    rjmp .+0              \n"
+        "    rjmp 3f               \n"
+        "2:  ldi  %[d], 11         \n"    /* bit 1: cycle 4, wait 34    */
+        "7:  dec  %[d]             \n"
+        "    brne 7b               \n"
+        "    nop                   \n"
+        "    cbi  %[port], %[pin]  \n"    /* low at cycle 40            */
+        "    rjmp .+0              \n"
+        "3:  dec  %[n]             \n"    /* cycle 42                   */
+        "    breq 4f               \n"
+        "    rjmp .+0              \n"
+        "    rjmp .+0              \n"
+        "    nop                   \n"
+        "    rjmp 1b               \n"    /* next high at cycle 53      */
+        "4:                        \n"
+        : [f] "+r" (frame), [n] "+r" (bits), [d] "+d" (d)
+        : [port] "I" (_SFR_IO_ADDR(PORTB)), [pin] "I" (PORTB1));
+}
+
+ISR(TIMER1_COMPA_vect)
+{
+    if (signal_on) dshot_send(dshot_frame);
+}
+
+#else
+
 static void write_pulse(uint16_t us)
 {
     /* OCR1A is double-buffered in mode 14: the new width starts on the next
      * frame, never in the middle of a pulse. */
     ATOMIC_BLOCK(ATOMIC_RESTORESTATE) { OCR1A = (uint16_t)(us * 2U - 1U); }
 }
+
+#endif
 
 static void set_us(uint16_t us)
 {
@@ -102,8 +179,10 @@ static void set_us(uint16_t us)
 
 static void signal_enable(bool on)
 {
+#ifndef DSHOT300
     if (on) TCCR1A |= _BV(COM1A1);        /* D9 driven by the timer        */
     else    TCCR1A &= ~_BV(COM1A1);       /* D9 back to PORTB1 = low       */
+#endif
     signal_on = on;
 }
 
@@ -111,15 +190,22 @@ static void timer_init(void)
 {
     digitalWrite(PIN_OUT, LOW);
     pinMode(PIN_OUT, OUTPUT);
+    write_pulse(US_ZERO);
     ATOMIC_BLOCK(ATOMIC_RESTORESTATE)
     {
         TCCR1A = 0;
         TCCR1B = 0;
         TCNT1  = 0;
+#ifdef DSHOT300
+        OCR1A  = (uint16_t)(FRAME_US * 2U - 1U);   /* frame period         */
+        TIMSK1 = _BV(OCIE1A);
+        TCCR1B = _BV(WGM12) | _BV(CS11);           /* CTC, 16 MHz / 8      */
+#else
         ICR1   = (uint16_t)(FRAME_US * 2U - 1U);   /* frame period         */
         OCR1A  = (uint16_t)(US_ZERO * 2U - 1U);
         TCCR1A = _BV(COM1A1) | _BV(WGM11);         /* fast PWM, TOP = ICR1 */
         TCCR1B = _BV(WGM13) | _BV(WGM12) | _BV(CS11); /* 16 MHz / 8        */
+#endif
     }
 }
 
@@ -129,8 +215,14 @@ static void print_out(const __FlashStringHelper *tag)
 {
     Serial.print(tag);
     Serial.print(F(" "));
+#ifdef DSHOT300
+    Serial.print(F("dshot "));
+    Serial.print(us_to_dshot(out_us));
+    Serial.print(F("  "));
+#else
     Serial.print(out_us);
     Serial.print(F(" us  "));
+#endif
     uint16_t pm = us_to_pm(out_us);
     Serial.print(pm / 10);
     Serial.print('.');
@@ -156,8 +248,8 @@ static void help(void)
         "  e [step] [ms]    staircase: step % (5) held ms (2000) up to the limit, then stop\n"
         "  p                follow the pot on A0 (full travel = limit), starts at zero only\n"
         "  l <pct>          throttle limit, 30 % at boot\n"
-        "  f                failsafe test: cut the signal (ESC must stop), f again: 1000 us\n"
-        "  s, 0 or Enter    stop (1000 us); D2 to GND does the same\n"
+        "  f                failsafe test: cut the signal (ESC must stop), f again: zero throttle\n"
+        "  s, 0 or Enter    stop (zero throttle); D2 to GND does the same\n"
         "  ?                this help and the status\n"
         "Arming: the ESC needs 1 s at zero after power-up or a failsafe."));
 }
@@ -168,7 +260,11 @@ static void status(void)
     print_pm(limit_pm);
     Serial.print(F("  frame "));
     Serial.print(FRAME_US);
-    Serial.print(F(" us  signal "));
+#ifdef DSHOT300
+    Serial.print(F(" us  DShot300  signal "));
+#else
+    Serial.print(F(" us  servo PWM  signal "));
+#endif
     Serial.println(signal_on ? F("on") : F("CUT"));
     print_out(F("out"));
 }
@@ -231,7 +327,7 @@ static void exec(char *cmd)
         {
             set_us(US_ZERO);
             signal_enable(true);
-            Serial.println(F("signal back at 1000 us, the ESC re-arms after 1 s"));
+            Serial.println(F("signal back at zero throttle, the ESC re-arms after 1 s"));
         }
         return;
     }

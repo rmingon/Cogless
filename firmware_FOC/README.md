@@ -91,15 +91,20 @@ Use a current-limited supply, no propeller, and read the bench values before tru
 3. **Observer**: in `RUN`, `foc_diag.flux_err_q14` should hover near 0 and `foc_trace[]` (debugger) shows `theta_hat` against `theta_used`, `id`, `iq`.
 4. **Motor parameters**: L sets the current-loop gain, so it matters for the start: 8 uH entered for a 3 uH motor made the forced start unreliable. The ripple between the two samples of a vector gives it (`m.al_up_e` / `al_dn_e`: L = V dt / di). Wrong R or flux mostly shift the low-speed hand-off; adjust `START_HANDOFF_ERPM` upwards if the hand-off is rough.
 
-## DShot300 input (option, not run on hardware)
+## DShot300 input (option)
 
-`RC_INPUT_DSHOT300 1` in `User/rc_input.h` replaces the servo PWM input by DShot300. The default build is unchanged: its code is identical to the one before the option existed.
+`RC_INPUT_DSHOT300 1` in `User/rc_input.h` replaces the servo PWM input by DShot300. It needs `FOC_TRACE_LEN 0`: the 256 sample bytes do not fit next to the trace. Both can be given to the compiler (`-DRC_INPUT_DSHOT300=1 -DFOC_TRACE_LEN=0`). The default build is unchanged: its code is identical to the one before the option existed.
 
-PA1 has no timer capture, so TIM3 paces two DMA channels (1 and 4) that copy the port A input register to RAM at 2.4 MHz, 8 samples per bit. A ring keeps the 53 us before the edge interrupt, which the control loop can delay by 45 us; the interrupt freezes it and starts a one-shot capture of the rest of the frame. The main loop decodes the frame, checks the CRC and arms the next capture. Values 48..2047 map to throttle 0..1000, 0 and the commands 1..47 read as zero throttle. No bidirectional DShot.
+PA1 has no timer capture, so the line is sampled: TIM3 paces DMA transfers that copy the port A input register to a ring of 256 bytes at 2 MHz, 6.7 samples per bit. On this chip a TIM3 compare event requests DMA channels 1, 2 and 3 one after the other and waits for each of them. The three must be enabled, and their transfers take 20 to 22 timer ticks, so the line is sampled every 24 ticks. Channel 1 fills the ring, channels 2 and 3 copy one byte to a dummy variable. The rising edge interrupt turns channel 2 into a countdown of 128 transfers: when it ends the sampling stalls and the ring holds the frame, even if the control loop delayed the interrupt by 45 us. The main loop decodes the frame, checks the CRC and restarts the sampling. Values 48..2047 map to throttle 0..1000, 0 and the commands 1..47 read as zero throttle. No bidirectional DShot.
 
-- It needs `FOC_TRACE_LEN 0`: the 272 sample bytes do not fit next to the trace.
-- The decoder is checked on a host model only. On the chip nothing is verified, and one point matters before any motor test: the DMA takes bus cycles from the control interrupt, which already uses most of the period. Flash with the bridge off, send DShot300 frames, and compare `isr=` and `ovr=` in the telemetry with and without the signal.
-- The `rc=` telemetry field shows the DShot value instead of a pulse width.
+Bench result on 2026-12-15, A2212 1400KV without propeller, 11.8 V, one frame per millisecond from the Uno [throttle tester](../throttle_tester/):
+
+- Motor stopped: about 1000 frames decoded per second, 0.1 % rejected. Values sent across the range (50, 295, 648, 1365, 2047) are read back exactly.
+- Motor running at 62 000 eRPM for 60 s: no fault, no lost control tick, no wrong value accepted, about 1 % of the captured frames rejected. The main loop decodes between two control interrupts, so about one frame in two is taken: the throttle is refreshed at 500 Hz or more.
+- Signal cut with the motor running: the motor stops on the 100 ms timeout.
+- The sampling takes bus cycles from the control interrupt. Its longest run reached 2264 ticks out of 2400 (1952 with the servo input). No tick was lost, but the margin is small: watch `ovr=` and `isr=` in the telemetry after any change to the control loop.
+
+`dshot_good` and `dshot_bad` (debugger) count the decoded and rejected frames. The `rc=` telemetry field shows the DShot value instead of a pulse width.
 
 ## Building outside MounRiver
 

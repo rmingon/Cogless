@@ -63,7 +63,7 @@ The **WCH CH32M007G8R6** integrates on a single die everything the brain of an E
 | **Start-up** | Automatic motor detection and tuning, stored in flash |
 | **Protection** | Hardware over-current break, cycle-by-cycle current limit, voltage and thermal derating |
 | **Openness** | KiCad sources, fabrication outputs and firmware, dual-licensed |
-| **Coming next** | [AM32](https://github.com/am32-firmware/AM32) firmware and DShot300 input: both are written, bench validation is next |
+| **Coming next** | [AM32](https://github.com/am32-firmware/AM32) firmware: written, bench validation is next. DShot300 input: runs on the bench with the FOC firmware |
 
 ## Hardware
 
@@ -129,7 +129,7 @@ The tables below describe the six-step firmware.
 | Start-up and arming tones | The motor itself is used as a speaker | Validated |
 | Servo PWM input | 1000 to 2000 µs on the control header | Implemented, bench validation pending |
 | Load test | Power stage under a real propeller or vehicle load | In progress |
-| DShot300 input | Digital throttle protocol, decoded from DMA samples of the control pin | Coming: written for the three firmwares (build option `RC_INPUT_DSHOT300` in the six-step and FOC ones), bench validation pending |
+| DShot300 input | Digital throttle protocol, decoded from DMA samples of the control pin | Validated on the bench with the FOC firmware (build option `RC_INPUT_DSHOT300`). Written for the six-step and AM32 ones, not yet run there |
 | AM32 firmware | The open-source ESC firmware, in [`firmware_AM32/`](firmware_AM32/) | Coming: builds, bench validation pending |
 | Telemetry | ESC data back to the flight controller | Planned |
 | Field-oriented control | Sinusoidal drive from the same hardware, in [`firmware_FOC/`](firmware_FOC/) | Experimental, bench only (unloaded motor, 20 kHz PWM) |
@@ -182,6 +182,7 @@ You can also build your own: the Gerbers, BOM and placement files are in [`hardw
 | [`firmware_FOC/`](firmware_FOC/) | Experimental FOC firmware, MounRiver Studio 2 project |
 | [`firmware_FOC/User/`](firmware_FOC/User/) | Cogless firmware sources |
 | [`firmware_AM32/`](firmware_AM32/) | Experimental [AM32](https://github.com/am32-firmware/AM32) port, GPL-3.0 only, not run on hardware |
+| [`throttle_tester/`](throttle_tester/) | Arduino Uno bench throttle source: servo PWM or DShot300 |
 | [`LICENSE-HARDWARE`](LICENSE-HARDWARE) | CERN-OHL-S v2 |
 | [`LICENSE-FIRMWARE`](LICENSE-FIRMWARE) | GPL-3.0 |
 | [`LICENSE-COMMERCIAL.md`](LICENSE-COMMERCIAL.md) | Commercial licensing |

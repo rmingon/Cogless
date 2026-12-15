@@ -223,7 +223,9 @@
 #define BEEP_I_MA                1500      /* square current on the d axis */
 
 /* ------------------------------------------------------------ diagnostics */
+#ifndef FOC_TRACE_LEN
 #define FOC_TRACE_LEN            16        /* entries, 0 disables (RAM is short: the interrupt code lives there too) */
+#endif
 #define FOC_TRACE_DIV_SHIFT      3U        /* one entry every 8 ticks */
 
 /* --------------------------------------------------------------- tests

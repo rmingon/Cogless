@@ -20,11 +20,11 @@
 #define RC_TIMEOUT_MS         100U
 #define RC_ARM_TIME_MS        1000U    /* zero throttle held this long to arm   */
 
-/* 1: DShot300 instead of servo PWM. The line is sampled by DMA at 2.4 MHz,
- * paced by TIM3 (DMA channels 1 and 4). Not run on hardware: the DMA takes
- * bus cycles from the control interrupt, check its duration with the bridge
- * off before any motor test. No bidirectional DShot, commands 1..47 read as
- * zero throttle. */
+/* 1: DShot300 instead of servo PWM. The line is sampled by DMA at 2 MHz,
+ * paced by TIM3 (DMA channels 1, 2 and 3). Not run with this firmware: the
+ * DMA takes bus cycles from the control interrupt, check its duration with
+ * the bridge off before any motor test. No bidirectional DShot, commands
+ * 1..47 read as zero throttle. */
 #ifndef RC_INPUT_DSHOT300
 #define RC_INPUT_DSHOT300     0
 #endif

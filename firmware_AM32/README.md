@@ -33,12 +33,12 @@ The CH32M007 has one advanced timer (TIM1), one general purpose timer with a pre
 | SysTick | 20 kHz AM32 routine, lower preemption level |
 | ADC, injected group | Floating phase, plus battery, shunt or NTC every seventh sample |
 | EXTI line 1 | Control input edges on PA1 |
-| TIM3 + DMA channels 1 and 4 | DShot300: PA1 sampled at 2.4 MHz, stopped once servo PWM is chosen |
+| TIM3 + DMA channels 1, 2 and 3 | DShot300: PA1 sampled at 2 MHz, stopped once servo PWM is chosen |
 | Last flash page (0x0800F700) | Settings, same place as the six-step firmware |
 
 **Back-EMF "comparator".** The floating phase is sampled at the end of the OFF time (zero cross at 0 V) and at the end of the ON time (zero cross at half the bus voltage). Below about 34 kHz both points are used in each period, above that the longer one. The result is the comparator level AM32 reads. A zero cross seen between two samples is dated half way between them. Tunables are at the top of [Mcu/m007/Src/comparator.c](Mcu/m007/Src/comparator.c).
 
-**Control input.** The port chooses the protocol itself, then hands AM32 the edge times it expects. TIM3 paces two DMA channels that copy the port A input register to RAM, 8 samples per DShot300 bit: a ring keeps the 27 us before the first edge of a frame, the edge interrupt freezes it and starts a one-shot capture of the frame. The 20 kHz routine decodes it ([Mcu/m007/Src/dshot_decode.c](Mcu/m007/Src/dshot_decode.c)), checks the CRC, and arms the next capture. Three valid frames in a row select DShot. Three rising edges followed by a line held high select servo PWM, and the sampling stops. A servo pulse is accepted only if the line stays high between its two edges, so a DShot signal is never read as a pulse width.
+**Control input.** The port chooses the protocol itself, then hands AM32 the edge times it expects. TIM3 paces DMA transfers that copy the port A input register to a ring of 256 bytes, 6.7 samples per DShot300 bit. On this chip a TIM3 compare event requests DMA channels 1, 2 and 3 one after the other and waits for each: channel 1 fills the ring, channels 2 and 3 copy one byte to a dummy variable. The edge interrupt turns channel 2 into a countdown, and when it ends the sampling stalls with the frame in the ring. The 20 kHz routine decodes it ([Mcu/m007/Src/dshot_decode.c](Mcu/m007/Src/dshot_decode.c)), checks the CRC, and arms the next capture. Three valid frames in a row select DShot. Three rising edges followed by a line held high select servo PWM, and the sampling stops. A servo pulse is accepted only if the line stays high between its two edges, so a DShot signal is never read as a pulse width.
 
 **Phase outputs.** Each pin switches between the TIM1 alternate function and a plain output, as in the other AM32 ports. The driver inputs are always driven. A TIM1 break latches a fault: the bridge stays off until the throttle has been at zero for 500 ms.
 
@@ -48,7 +48,7 @@ The CH32M007 has one advanced timer (TIM1), one general purpose timer with a pre
 - Speed: one or two samples per PWM period bound the zero-cross resolution. Expect a ceiling well below what AM32 reaches with a real comparator. The number is not measured.
 - Each comparator level is a single ADC sample. The AM32 filter loops read the same sample again, they do not filter here.
 - Current reads zero below about 12 % duty (ON time too short for the shunt conversion).
-- DShot300: the decoder is checked on a host model only (frames with a clock mismatch of 3 %, late edge interrupt, lost sample). On the chip, nothing is verified: that the TIM3 compare events reach DMA channels 1 and 4, and how many bus cycles the 2.4 MHz sampling takes from the motor interrupts. By design about one frame in two is decoded at 8 kHz frame rate, every frame at 4 kHz and below.
+- DShot300: the same capture and decoder run on the bench with `firmware_FOC` (see its README), not with this port. Open here: how many bus cycles the 2 MHz sampling takes from the motor interrupts. By design about one frame in two is decoded at 8 kHz frame rate, every frame at 4 kHz and below.
 - Settings cannot be changed without rebuilding: edit the defaults in [Mcu/m007/Src/eeprom.c](Mcu/m007/Src/eeprom.c) (AM32 EEPROM layout, version 4). The input type is automatic.
 - LED: solid when armed, slow blink when waiting for a signal, fast blink on a hardware fault.
 
