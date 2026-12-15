@@ -8,7 +8,7 @@ Sensorless six-step (trapezoidal) BLDC controller for the Cogless ESC. MounRiver
 |---|---|
 | `User/board.h` | Pin map and scaling constants, derived from `hardware/hardware.kicad_sch` |
 | `User/motor_config.h` | Tunables: PWM frequency, dead time, start ramp, current and voltage limits |
-| `User/motor.c` | 48 kHz control loop: TIM1 PWM to the internal gate driver, PGA current sense, BEMF zero-crossing commutation, protections |
+| `User/motor.c` | Control loop at the PWM frequency (32 kHz): TIM1 PWM to the internal gate driver, PGA current sense, BEMF zero-crossing commutation, protections |
 | `User/rc_input.c` | Servo PWM throttle capture on J2.3 (EXTI on PA1, TIM2 as time base). Optional DShot300, see below |
 | `User/dshot_decode.c` | DShot300 frame from samples of the line |
 | `User/telemetry.c` | Text telemetry over the SDI debug wire, non-blocking |
@@ -35,7 +35,7 @@ Validated on the bench on 2026-09-30 with a 1503 motor on 3S: open-loop start, h
 
 ## How it works
 
-Each PWM period (48 kHz, centre-aligned) TIM1 CH4 starts an ADC injected sequence inside the high-side ON pulse: PGA output (current), floating-phase voltage, bus voltage. The floating phase is also sampled in the middle of the OFF time, where it reads 1.5 times its back-EMF against ground; that sample drives the zero-crossing detector. The loop applies blanking after each commutation and commutates 30 degrees (minus a small advance) after the crossing. When the first samples show the crossing already passed, the crossing is dated at the detection, so a rotor running ahead is caught up. Startup: bootstrap precharge (all low-side on), alignment, then an open-loop ramp until six consecutive zero crossings land in the middle of the forced steps.
+Each PWM period (32 kHz, centre-aligned) TIM1 CH4 starts an ADC injected sequence inside the high-side ON pulse: PGA output (current), floating-phase voltage, bus voltage. The floating phase is also sampled in the middle of the OFF time, where it reads 1.5 times its back-EMF against ground; that sample drives the zero-crossing detector. The loop applies blanking after each commutation and commutates 30 degrees (minus a small advance) after the crossing. When the first samples show the crossing already passed, the crossing is dated at the detection, so a rotor running ahead is caught up. Startup: bootstrap precharge (all low-side on), alignment, then an open-loop ramp until six consecutive zero crossings land in the middle of the forced steps.
 
 Protections:
 
@@ -108,17 +108,19 @@ LED: fast blinking during the tune, three long blinks when done. If the tune fai
 ## Limits of this version
 
 - The step is capped at 4 ticks with the dual-sample detector (6 below `ZC_ON_MIN_DUTY` or with `ZC_DUAL_SAMPLE 0`), so the electrical speed is limited to about 80 000 eRPM at 32 kHz and 120 000 eRPM at 48 kHz (about 17 000 rpm on a 14-pole motor). A proportional duty cap holds the speed just under that ceiling. The commutation still happens on a control tick, so at the ceiling its timing moves by up to half a tick (7.5 degrees). At 48 kHz the OFF-time sample limits the duty to about 83 %.
-- Servo PWM input by default. DShot300 is a build option that has not run with this firmware (below). The analog encoder input on PA1 is not implemented.
+- Servo PWM input by default. DShot300 is a build option that is not validated with this firmware (below). The analog encoder input on PA1 is not implemented.
 - No FOC yet: this is the six-step baseline to validate the hardware.
 
-## DShot300 input (option, not run with this firmware)
+## DShot300 input (option, not validated)
 
 `RC_INPUT_DSHOT300 1` in `User/rc_input.h` replaces the servo PWM input by DShot300. The default build is unchanged: its code is identical to the one before the option existed.
 
 PA1 has no timer capture, so the line is sampled: TIM3 paces DMA transfers that copy the port A input register to a ring of 256 bytes at 2 MHz, 6.7 samples per bit. On this chip a TIM3 compare event requests DMA channels 1, 2 and 3 one after the other and waits for each of them. The three must be enabled, and their transfers take 20 to 22 timer ticks, so the line is sampled every 24 ticks. Channel 1 fills the ring, channels 2 and 3 copy one byte to a dummy variable. The rising edge interrupt turns channel 2 into a countdown of 128 transfers: when it ends the sampling stalls and the ring holds the frame, even if the control loop delayed the interrupt by 45 us. The main loop decodes the frame, checks the CRC and restarts the sampling. Values 48..2047 map to throttle 0..1000, 0 and the commands 1..47 read as zero throttle. No bidirectional DShot.
 
-- The same capture and decoder are validated on the bench with `firmware_FOC` (see its README). This firmware only compiles with the option: it has not run on the board.
-- The sampling takes bus cycles from the control interrupt (about 15 % more time in the FOC one). First test with the bridge off and DShot300 frames on the input, and read `cc_isr_max` and `cc_overrun`.
+- The same capture and decoder are validated on the bench with `firmware_FOC` (see its README).
+- On the bench with this firmware (A2212 without propeller, 11 to 12 V, one frame per millisecond from the Uno tester), the frames are decoded: none rejected at standstill, one out of 25 000 with the motor running. The motor runs 6 s at 10 % and follows ramps to 20 % then 30 % with no fault and no lost control tick.
+- A step from zero to 20 % does not pass: three times out of three the motor stopped or the chip restarted 2 to 3 s after the step, once on a lab supply and twice on a battery. The same step passes with the servo PWM build on the battery. The cause is not found. After the restart the motor stays off until the throttle returns to zero.
+- The sampling takes bus cycles from the control interrupt: `cc_isr_max` reads 1459 ticks of the 1500 of a period, against 1272 with the servo PWM build on the same runs.
 - `dshot_good` and `dshot_bad` (debugger) count the decoded and rejected frames. The `rc=` telemetry field shows the DShot value instead of a pulse width.
 
 ## Building outside MounRiver

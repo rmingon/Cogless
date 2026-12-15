@@ -7,7 +7,8 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/core-RISC--V%2048%20MHz-1f6feb" alt="RISC-V">
-  <img src="https://img.shields.io/badge/input-2S%E2%80%934S%20LiPo-2ea043" alt="2S to 4S">
+  <img src="https://img.shields.io/badge/input-2S%20to%204S%20LiPo-2ea043" alt="2S to 4S">
+  <img src="https://img.shields.io/badge/throttle-servo%20PWM%2C%20DShot300%20option-2ea043" alt="Servo PWM, DShot300 as an option">
   <img src="https://img.shields.io/badge/PCB-4%20layers%2C%2045%C3%9740%20mm-6e7781" alt="PCB">
   <img src="https://img.shields.io/badge/EDA-KiCad%2010-orange" alt="KiCad 10">
   <img src="https://img.shields.io/badge/hardware-CERN--OHL--S%20v2-8250df" alt="CERN-OHL-S v2">
@@ -51,6 +52,20 @@
 
 ---
 
+## Contents
+
+- [Overview](#overview)
+- [What works today](#what-works-today)
+- [Hardware](#hardware)
+- [Firmware](#firmware)
+- [Throttle input](#throttle-input)
+- [Get one](#get-one)
+- [Getting started](#getting-started)
+- [Repository layout](#repository-layout)
+- [Safety](#safety)
+- [Contributing](#contributing)
+- [License](#license)
+
 ## Overview
 
 Most hobby ESCs are black boxes: closed firmware, undocumented hardware, and a microcontroller, gate driver and op-amps spread over a dozen chips. Cogless takes the opposite approach.
@@ -59,11 +74,26 @@ The **WCH CH32M007G8R6** integrates on a single die everything the brain of an E
 
 | | |
 |---|---|
-| **Control** | Sensorless six-step (trapezoidal) commutation, back-EMF sensing. Experimental sensorless FOC as a second firmware |
+| **Control** | Sensorless six-step (trapezoidal) commutation on back-EMF. Sensorless field-oriented control as a second, experimental firmware |
+| **Throttle** | Servo PWM, 1000 to 2000 µs. DShot300 as a build option, validated with the FOC firmware |
 | **Start-up** | Automatic motor detection and tuning, stored in flash |
-| **Protection** | Hardware over-current break, cycle-by-cycle current limit, voltage and thermal derating |
-| **Openness** | KiCad sources, fabrication outputs and firmware, dual-licensed |
-| **Coming next** | [AM32](https://github.com/am32-firmware/AM32) firmware: written, bench validation is next. DShot300 input: runs on the bench with the FOC firmware |
+| **Protection** | Hardware over-current break, cycle-by-cycle current limit, voltage and thermal derating, signal-loss failsafe |
+| **Openness** | KiCad sources, fabrication outputs and firmware, dual-licensed, OSHWA certified |
+
+## What works today
+
+Three firmwares run on the same board. The table gives the state of each on the bench.
+
+| | [Six-step](firmware_sixstep/) | [FOC](firmware_FOC/) | [AM32 port](firmware_AM32/) |
+|---|---|---|---|
+| Role | Reference firmware, flashed on the boards sold | Experimental | Experimental |
+| Motor drive | Runs motors on the bench, with and without a propeller | Unloaded motor only, up to 75 000 eRPM | Builds, not run on a motor yet |
+| Servo PWM input | Validated | Validated | Written, not run |
+| DShot300 input | Not validated: runs at steady throttle and on ramps, a throttle step stops or restarts the ESC | Validated | Written, not run |
+| Motor auto-tune | Validated | No: motor parameters are compiled in | No: AM32 defaults are compiled in |
+| Telemetry to the flight controller | Planned | Planned | Planned |
+
+Still open: full-power characterisation under a propeller, and the FOC firmware under load.
 
 ## Hardware
 
@@ -79,7 +109,7 @@ The **WCH CH32M007G8R6** integrates on a single die everything the brain of an E
 | Current sense | 2 mΩ 2512 shunt, Kelvin-routed differential pair, internal PGA (× 16) |
 | Voltage sense | Three phase back-EMF dividers and one battery divider, 33 kΩ / 8.2 kΩ (≈ 25 V full scale) |
 | Temperature | 10 kΩ B3500 NTC (Cantherm CMFA103J3500HANT) against the low-side MOSFETs |
-| Control input | 3-pin header (5 V, GND, signal) |
+| Control input | 3-pin header (5 V, GND, signal): servo PWM or DShot300 |
 | Debug | WCH 1-wire SDI (SWIO pad), WCH-LinkE |
 | Indicator | Status LED |
 | Board | 4 layers, 45 × 40 mm, KiCad 10 |
@@ -95,7 +125,7 @@ The **WCH CH32M007G8R6** integrates on a single die everything the brain of an E
 | **Current sensing** | The shunt is read differentially: both PGA inputs run as a Kelvin pair straight from the shunt pads, so gate-drive noise and power-trace drops stay out of the measurement. |
 | **Hardware over-current** | The PGA output feeds an internal comparator wired to the timer's break input: the bridge shuts down without any software involvement. |
 | **Gate safety** | All six MOSFETs have 100 kΩ gate pull-downs, the high sides referenced to their own phase node, so the bridge stays off while the driver powers up. |
-| **Sensorless and encoder-ready** | The three phase dividers feed the ADC for back-EMF detection. The control header lands on an ADC and timer-capable pin, ready for an AS5600 or MT6701 encoder. |
+| **Sensorless and encoder-ready** | The three phase dividers feed the ADC for back-EMF detection. The control header lands on an ADC-capable pin, ready for an analog encoder. |
 | **Supply jumper JP1** | Shorts VHV to VCC12V and bypasses the internal high-voltage regulator, which needs more than 18 V. **JP1 must stay closed for every supported pack, 2S to 4S.** It is bridged by default. |
 
 ### Schematic
@@ -108,31 +138,24 @@ The full KiCad project (schematic, routed board) and the fabrication outputs (BO
 
 ## Firmware
 
-Two firmwares share the board, each a MounRiver Studio 2 project with its own README covering the internals, the test modes and the bring-up notes. A port of AM32 is on its way:
-
-| Firmware | Control | State |
+| Firmware | Control | Notes |
 |---|---|---|
-| [`firmware_sixstep/`](firmware_sixstep/) ([README](firmware_sixstep/README.md)) | Six-step, back-EMF zero crossings | The reference firmware, described below |
-| [`firmware_FOC/`](firmware_FOC/) ([README](firmware_FOC/README.md)) | Field-oriented control, single shunt, flux observer | Experimental: starts and runs an unloaded motor on the bench, not validated under load |
-| [`firmware_AM32/`](firmware_AM32/) ([README](firmware_AM32/README.md)) | [AM32](https://github.com/am32-firmware/AM32) v2.22, back-EMF read by the ADC | Coming: it builds, it has not run on a motor yet. GPL-3.0 only |
+| [`firmware_sixstep/`](firmware_sixstep/) ([README](firmware_sixstep/README.md)) | Six-step, back-EMF zero crossings | The reference. MounRiver Studio 2 project |
+| [`firmware_FOC/`](firmware_FOC/) ([README](firmware_FOC/README.md)) | Field-oriented control, single shunt, flux observer | Sinusoidal drive from the same hardware. MounRiver Studio 2 project |
+| [`firmware_AM32/`](firmware_AM32/) ([README](firmware_AM32/README.md)) | [AM32](https://github.com/am32-firmware/AM32) v2.22, back-EMF read by the ADC | Port of the open-source ESC firmware, built with `make`. GPL-3.0 only |
 
-The tables below describe the six-step firmware.
+Each folder has its own README with the internals, the test modes and the bring-up notes. All three also build from the command line with the toolchain shipped with MounRiver Studio 2. The rest of this section describes the six-step firmware.
 
-### Features
+### Six-step features
 
-| Feature | Description | Status |
-|---|---|---|
-| Six-step sensorless control | 48 kHz centre-aligned PWM, 400 ns dead time, closed loop on back-EMF zero crossings | Validated at 24 kHz, 48 kHz bench pending |
-| Back-EMF sensing | Floating phase sampled in the PWM off-time, against ground | Validated |
-| Current sensing | Single shunt, differential PGA, sampled inside the high-side pulse | Validated |
-| Motor auto-tune | Start current, noise floor, open-loop acceleration, hand-off speed, closed-loop acceleration | Validated |
-| Start-up and arming tones | The motor itself is used as a speaker | Validated |
-| Servo PWM input | 1000 to 2000 µs on the control header | Implemented, bench validation pending |
-| Load test | Power stage under a real propeller or vehicle load | In progress |
-| DShot300 input | Digital throttle protocol, decoded from DMA samples of the control pin | Validated on the bench with the FOC firmware (build option `RC_INPUT_DSHOT300`). Written for the six-step and AM32 ones, not yet run there |
-| AM32 firmware | The open-source ESC firmware, in [`firmware_AM32/`](firmware_AM32/) | Coming: builds, bench validation pending |
-| Telemetry | ESC data back to the flight controller | Planned |
-| Field-oriented control | Sinusoidal drive from the same hardware, in [`firmware_FOC/`](firmware_FOC/) | Experimental, bench only (unloaded motor, 20 kHz PWM) |
+| Feature | Description |
+|---|---|
+| Sensorless control | Centre-aligned PWM at 32 kHz (24 and 48 kHz selectable), 400 ns dead time, closed loop on back-EMF zero crossings |
+| Back-EMF sensing | Floating phase sampled in the PWM off-time, against ground |
+| Current sensing | Single shunt, differential PGA, sampled inside the high-side pulse |
+| Motor auto-tune | Start current, noise floor, open-loop acceleration, hand-off speed, closed-loop acceleration. Runs at the first power-up, result kept in flash |
+| Tones | Start-up and arming melodies, the motor itself is the speaker |
+| Throttle input | Servo PWM. DShot300 is a build option, not validated with this firmware |
 
 ### Protections
 
@@ -144,7 +167,7 @@ The tables below describe the six-step firmware.
 | Speed ceiling | Duty backed off at the highest speed the sampling can follow |
 | Under-voltage | Cell count detected at arming, fold-back then cut-off per cell |
 | Over-temperature | Board temperature read every 100 ms, derating from 80 °C, cut-off at 100 °C |
-| Loss of signal | Throttle failsafe after 100 ms without a valid pulse |
+| Loss of signal | Throttle failsafe after 100 ms without a valid pulse or frame |
 | Desynchronisation and stall | Outputs off, automatic restart at zero throttle |
 | Watchdog | Independent watchdog, 100 ms |
 
@@ -152,8 +175,28 @@ The tables below describe the six-step firmware.
 
 | Limitation | Detail |
 |---|---|
-| Speed ceiling | About 80 000 eRPM at 48 kHz (≈ 11 400 rpm on a 14-pole motor), duty limited to about 83 % |
+| Speed ceiling | About 80 000 eRPM at 32 kHz (≈ 11 400 rpm on a 14-pole motor), 120 000 eRPM at 48 kHz, duty limited to about 83 % at 48 kHz |
 | Load validation | Full-power behaviour under a propeller is still being characterised |
+| No telemetry | The ESC does not report back to the flight controller yet. Debug telemetry goes through the WCH-LinkE |
+
+## Throttle input
+
+The signal pin of the control header (J2.3) takes one of two protocols.
+
+| Protocol | How it is read | Selection |
+|---|---|---|
+| Servo PWM, 1000 to 2000 µs | Both edges time-stamped by an interrupt. 1050 µs or less is zero and arms the ESC, 1950 µs or more is full throttle | Default in the six-step and FOC firmwares |
+| DShot300 | The pin has no timer capture, so the line is sampled at 2 MHz by DMA into a ring, and the frame is decoded and CRC-checked in software. Values 48 to 2047 are the throttle, 0 and the commands read as zero | Build option `RC_INPUT_DSHOT300` in the six-step and FOC firmwares |
+
+The AM32 port detects the protocol by itself. The six-step and FOC firmwares arm after one second at zero throttle and stop the motor when the signal is missing for 100 ms. Bidirectional DShot, DShot150 and DShot600 are not supported.
+
+DShot300 on the bench, with one frame per millisecond and an unloaded motor:
+
+- **FOC firmware**: 60 s at 62 000 eRPM with no fault, no lost control tick and no wrong value accepted. About 1 % of the frames are rejected by the CRC check.
+- **Six-step firmware**: the frames are decoded (one rejected out of 25 000) and the motor follows ramps to 30 % throttle. A step from zero to 20 % stopped or restarted the ESC three times out of three, where the same step passes in servo PWM. The cause is not found: use servo PWM with this firmware.
+- **AM32 port**: not run.
+
+[`throttle_tester/`](throttle_tester/) is an Arduino Uno sketch that generates either signal on the bench, with a throttle limit, ramps, staircases and a failsafe test.
 
 ## Get one
 
@@ -168,8 +211,9 @@ You can also build your own: the Gerbers, BOM and placement files are in [`hardw
 | 1 | Order the board from the files in [`hardware/production/`](hardware/production/), or build it from the KiCad sources. |
 | 2 | Check that **JP1 is closed**. |
 | 3 | Open [`firmware_sixstep/`](firmware_sixstep/) in MounRiver Studio 2, build, and flash through a WCH-LinkE on SWIO, GND and 5 V. |
-| 4 | First power-up on a current-limited supply, motor fixed, **no propeller**. The ESC beeps, then tunes itself to the motor. |
-| 5 | Set the throttle source and limits in [`motor_config.h`](firmware_sixstep/User/motor_config.h). |
+| 4 | First power-up on a current-limited supply, motor fixed, **no propeller**. The ESC beeps, then tunes itself to the motor: the motor turns on its own for a few seconds. |
+| 5 | Connect a servo tester or a receiver to the control header (servo PWM, 1000 to 2000 µs). Hold zero throttle for one second to arm. |
+| 6 | Adjust the limits in [`motor_config.h`](firmware_sixstep/User/motor_config.h) to your motor and pack. |
 
 ## Repository layout
 
@@ -177,12 +221,10 @@ You can also build your own: the Gerbers, BOM and placement files are in [`hardw
 |---|---|
 | [`hardware/`](hardware/) | KiCad 10 project: schematic, PCB |
 | [`hardware/production/`](hardware/production/) | Fabrication outputs: BOM, placement, netlist, Gerber archive |
-| [`firmware_sixstep/`](firmware_sixstep/) | Six-step firmware, MounRiver Studio 2 project |
-| [`firmware_sixstep/User/`](firmware_sixstep/User/) | Cogless firmware sources |
-| [`firmware_FOC/`](firmware_FOC/) | Experimental FOC firmware, MounRiver Studio 2 project |
-| [`firmware_FOC/User/`](firmware_FOC/User/) | Cogless firmware sources |
-| [`firmware_AM32/`](firmware_AM32/) | Experimental [AM32](https://github.com/am32-firmware/AM32) port, GPL-3.0 only, not run on hardware |
-| [`throttle_tester/`](throttle_tester/) | Arduino Uno bench throttle source: servo PWM or DShot300 |
+| [`firmware_sixstep/`](firmware_sixstep/) | Six-step firmware, sources in `User/` |
+| [`firmware_FOC/`](firmware_FOC/) | FOC firmware, sources in `User/` |
+| [`firmware_AM32/`](firmware_AM32/) | AM32 port, GPL-3.0 only |
+| [`throttle_tester/`](throttle_tester/) | Arduino Uno bench throttle source (PlatformIO): servo PWM or DShot300 |
 | [`LICENSE-HARDWARE`](LICENSE-HARDWARE) | CERN-OHL-S v2 |
 | [`LICENSE-FIRMWARE`](LICENSE-FIRMWARE) | GPL-3.0 |
 | [`LICENSE-COMMERCIAL.md`](LICENSE-COMMERCIAL.md) | Commercial licensing |
